@@ -160,6 +160,67 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+/// Which corner the performance panel sits in (fernet-con-coca: the F10 / launcher row
+/// `panel_position`, `LARP_PANEL_POSITION`); bottom right unless asked otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CornerPosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl CornerPosition {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::TopLeft,
+            1 => Self::TopRight,
+            2 => Self::BottomLeft,
+            _ => Self::BottomRight,
+        }
+    }
+}
+
+static PANEL_POSITION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+/// Move the F9 panel to a corner from its next drawing: 0 top left, 1 top right,
+/// 2 bottom left, 3 bottom right.
+pub fn ask_panel_position(corner: u8) {
+    PANEL_POSITION.store(corner.min(3), Ordering::Relaxed);
+}
+
+pub(crate) fn corner_position() -> CornerPosition {
+    CornerPosition::from_u8(PANEL_POSITION.load(Ordering::Relaxed))
+}
+
+/// The top left pixel of a `w` x `h` panel in `position`, `inset` from the output's edges.
+pub(crate) fn corner_at(position: CornerPosition, width: u32, height: u32, w: u32, h: u32, inset: u32) -> (u32, u32) {
+    let right = width.saturating_sub(w + inset);
+    let bottom = height.saturating_sub(h + inset);
+    match position {
+        CornerPosition::TopLeft => (inset, inset),
+        CornerPosition::TopRight => (right, inset),
+        CornerPosition::BottomLeft => (inset, bottom),
+        CornerPosition::BottomRight => (right, bottom),
+    }
+}
+
+#[cfg(test)]
+mod corner_position_tests {
+    use super::*;
+
+    #[test]
+    fn corners_keep_the_inset_from_their_two_edges() {
+        assert_eq!(corner_at(CornerPosition::TopLeft, 1920, 1080, 200, 100, 16), (16, 16));
+        assert_eq!(corner_at(CornerPosition::TopRight, 1920, 1080, 200, 100, 16), (1704, 16));
+        assert_eq!(corner_at(CornerPosition::BottomLeft, 1920, 1080, 200, 100, 16), (16, 964));
+        assert_eq!(corner_at(CornerPosition::BottomRight, 1920, 1080, 200, 100, 16), (1704, 964));
+        assert_eq!(CornerPosition::from_u8(0), CornerPosition::TopLeft);
+        assert_eq!(CornerPosition::from_u8(3), CornerPosition::BottomRight);
+        assert_eq!(CornerPosition::from_u8(9), CornerPosition::BottomRight);
+    }
+}
+
 /// F9 size relative to the monitor's text scale. At 96 DPI, 50% of the
 /// normal 0.75 scale would be below the renderer's 0.5 glyph scale floor.
 static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
@@ -1014,7 +1075,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => super::corner_at(super::corner_position(), width, height, f.Width, f.Height, inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {

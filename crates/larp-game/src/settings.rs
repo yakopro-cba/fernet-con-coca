@@ -86,6 +86,8 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Which corner the F9 performance overlay sits in (`larp_gpu::overlay`).
+    PanelPosition,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
 }
@@ -116,6 +118,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::RainFix => Some("launcher"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::PanelPosition => Some("bottom-right"),
         }
     }
 
@@ -144,6 +147,7 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::PanelPosition
             | Target::RainFix => false,
         }
     }
@@ -347,6 +351,10 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// The F9 overlay's corners (`larp_gpu::overlay::ask_panel_position`).
+const PANEL_POSITIONS: &[Choice] =
+    &[c("top-left", 0.0), c("top-right", 1.0), c("bottom-left", 2.0), c("bottom-right", 3.0)];
+
 const PANEL_SCALES: &[Choice] = &[
     c("75%", 0.75),
     c("100%", 1.0),
@@ -819,6 +827,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_SCALES,
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
+    },
+    Setting {
+        key: "panel_position",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "The corner the F9 performance overlay sits in.",
+        target: Target::PanelPosition,
+        choices: PANEL_POSITIONS,
+        when: When::Now,
+        env: Some("LARP_PANEL_POSITION"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
