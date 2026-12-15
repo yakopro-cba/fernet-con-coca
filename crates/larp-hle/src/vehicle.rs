@@ -62,6 +62,11 @@ const PED_COMP_MAP: usize = 0x0abb_eed8;
 const PED_COMP_POOLS: usize = 0x0abb_eee8;
 const PED_COMP_VEH_ALT: usize = 0x46;
 const PED_COMP_VEHICLE: usize = 0x47;
+/// The local player's weapon component and its equipped-weapon hash (LarpCity
+/// `vehicle.rs`, build 1.0.2.1): used by `LmbMelee` to punch only when unarmed.
+const PED_COMP_WEAPON: usize = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
 const PED_IN_VEHICLE_BIT: u32 = 0x20;
 const PED_POOL: usize = 0x0abb_6918;
 const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
@@ -569,6 +574,62 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
             comp_id,
         )
     }
+}
+
+/// The local player's equipped weapon hash (ECS component `0x4b`, `+0x1714`),
+/// as LarpCity reads it.
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1.
+unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
+    // SAFETY: `.data` globals of build 1.0.2.1; every pointer is checked and the
+    // component's element size bounds the read.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (ped_handle & 0x003e_0000) != 0x0006_0000 {
+            return None;
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let (comp, elem_size) = ecs_slot_with_size(
+            (ped_handle & INVALID_HANDLE_IDX) as usize,
+            stride,
+            map,
+            pools,
+            PED_COMP_WEAPON,
+        )?;
+        if elem_size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// `Some(true)` when the local player is unarmed, `Some(false)` when holding a
+/// weapon, `None` out of play, unhooked, or unknown.
+pub fn is_unarmed() -> Option<bool> {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let base = BASE.load(Ordering::Acquire);
+    let unarmed = if base == 0 || !in_play(base) {
+        None
+    } else {
+        // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` holds.
+        unsafe { equipped_weapon_hash_in(base) }.map(|h| h == WEAPON_UNARMED_HASH)
+    };
+    let code = match unarmed {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    if LAST.swap(code, Ordering::Relaxed) != code {
+        tracing::debug!(?unarmed, "vehicle controls: local player unarmed state changed");
+    }
+    unarmed
 }
 
 unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {

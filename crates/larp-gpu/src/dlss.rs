@@ -2380,7 +2380,7 @@ mod tests {
     /// widths, gives that mode's perf-quality value.
     #[test]
     fn perf_quality_by_mode_on_the_grid() {
-        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        let modes = [(1.0, 5), (0.88, 2), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
         for output in [1280, 1920, 2560, 3440, 3840] {
             for (scale, expected) in modes {
                 let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;

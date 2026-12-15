@@ -282,9 +282,24 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+        // A scripted-trigger minigame takes the wheel as trigger pressure
+        // (`WheelPressure`), not as weapon / wheel notches.
+        if wheel_pressure_wanted() {
+            PRESSURE_WHEEL.fetch_add(delta, Relaxed);
+            return;
+        }
         wheel().scroll(delta);
         crate::native_actions::note_wheel(delta);
     }
+}
+
+/// `WheelPressure`: wheel deltas waiting for the next poll.
+static PRESSURE_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// `WheelPressure` on, and a scripted-trigger minigame on foot right now.
+static PRESSURE_WHEEL_ON: AtomicBool = AtomicBool::new(false);
+
+fn wheel_pressure_wanted() -> bool {
+    PRESSURE_WHEEL_ON.load(Relaxed) && crate::native_actions::minigame_triggers_active()
 }
 
 /// True while mouse button `vk` (`1..=6`) is held in-world (combining `WM_*BUTTONDOWN`
@@ -323,11 +338,13 @@ pub(crate) struct AimSettings {
     pub sensitivity: Option<f32>,
     pub invert_y: bool,
     pub menus: bool,
+    /// `MenuMouse = map`: the mouse on the map only; menus keep the pad's way.
+    pub map_only: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self { native: true, sensitivity: None, invert_y: false, menus: true, map_only: false }
     }
 }
 
@@ -395,6 +412,54 @@ pub(crate) struct NativeActionSettings {
     pub switch_shoulder: u8,
     pub dive: u8,
     pub vehicle_aim: u8,
+    /// `LmbMelee = 1`: on foot and unarmed, the left mouse button also presses B (GTA VI's unarmed melee; X is jump)
+    /// (melee). Off by default.
+    pub lmb_melee: bool,
+    /// `MeleeGrab`: a key that is RT (grab) under `LmbMelee` and opens a grab window
+    /// in which the left click is RT + B again (spam to choke). Bind it to RT too.
+    pub melee_grab: u8,
+    /// `WheelTabs = 1`: in the Weapon Wheel, a scroll notch either way presses RB
+    /// (next tab) instead of stepping the quick-select item. Off by default.
+    pub wheel_tabs: bool,
+    /// `WheelConfirm`: in the Weapon Wheel this key presses A (select / put on)
+    /// and none of its other buttons (e.g. Space = A there, X jump elsewhere).
+    pub wheel_confirm: u8,
+    /// `WheelConsume`: in the Weapon Wheel this key presses X (use the first
+    /// quick item, e.g. health) and nothing else it is bound to (e.g. Mouse1's RT).
+    pub wheel_consume: u8,
+    /// `WheelNextTab`: in the Weapon Wheel / vehicle-radio wheel this key presses
+    /// RB (next tab / option) and none of its other buttons (e.g. E's D-pad Right).
+    pub wheel_next_tab: u8,
+    /// `MapSwapAX = 1`: on the map the keys of A and X swap (Space = A "set
+    /// destination", Shift = X "add marker" with the usual A = Shift, X = Space).
+    pub map_swap_ax: bool,
+    /// `RadioWheelWS = 1`: in the radio wheel (opened on D-pad Left) W / S move
+    /// its vertical selector (right stick up / down: vehicle / on demand).
+    pub radio_wheel_ws: bool,
+    /// `WheelPressure = 1`: in a scripted-trigger minigame (lockpick, saw,
+    /// drill) a wheel notch moves RT's pressure 5% and the level then holds.
+    pub wheel_pressure: bool,
+    /// `MenuConfirm = 1`: in menus other than the map, `WheelConfirm` (Space)
+    /// presses A (select / open) instead of its own button (X: photo mode).
+    pub menu_confirm: bool,
+    /// `MenuBack = <key>`: in menus other than the map this key presses B (back /
+    /// close) instead of its own buttons (Ctrl: crouch). Kept as is on the map
+    /// (Ctrl resets the view there) and in the world.
+    pub menu_back: u8,
+    /// `SpamKey = <key>`: in a scripted-trigger minigame (the gym's reps) this key
+    /// presses A (the "tap repeatedly" ring, normally Shift) instead of its own
+    /// buttons, and A's prompt names it.
+    pub spam_key: u8,
+    /// `FrameWarpAim = 1`: Reflex 2 Frame Warp (`frame_warp = on`) only moves the
+    /// picture while the aim button (LT, right click) is held.
+    pub frame_warp_aim: bool,
+    /// `ScriptedTriggerRamp = <ms>`: in a scripted-trigger minigame (gym reps,
+    /// drill, lockpick) a held trigger reaches full pressure in this time and a
+    /// released one empties in it. 0 keeps VODKA's ramp (1250 ms up, ~1670 down).
+    pub scripted_ramp_ms: u16,
+    /// `WeaponHandgun` / `WeaponShotgun` / `WeaponRifle` / `WeaponThrown`: keys for
+    /// the PC weapon-category controls (`INPUT_SELECT_WEAPON_*`), when the build has them.
+    pub weapon_keys: [u8; 4],
 }
 
 impl Default for NativeActionSettings {
@@ -409,6 +474,21 @@ impl Default for NativeActionSettings {
             switch_shoulder: b'X',
             dive: 0x11, // Ctrl
             vehicle_aim: 2, // Mouse2
+            lmb_melee: false,
+            melee_grab: 0,
+            wheel_tabs: false,
+            wheel_confirm: 0,
+            wheel_consume: 0,
+            wheel_next_tab: 0,
+            map_swap_ax: false,
+            radio_wheel_ws: false,
+            wheel_pressure: false,
+            menu_confirm: false,
+            menu_back: 0,
+            spam_key: 0,
+            frame_warp_aim: false,
+            scripted_ramp_ms: 0,
+            weapon_keys: [0; 4],
         }
     }
 }
@@ -1017,7 +1097,13 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
             continue;
         }
         if out.eq_ignore_ascii_case("MenuMouse") {
-            b.aim.menus = flag(input).ok_or_else(err)?;
+            if input.trim().eq_ignore_ascii_case("map") {
+                b.aim.menus = true;
+                b.aim.map_only = true;
+            } else {
+                b.aim.menus = flag(input).ok_or_else(err)?;
+                b.aim.map_only = false;
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("SprintMode") {
@@ -1051,6 +1137,76 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("WheelWeaponSwitch") || out.eq_ignore_ascii_case("wheel_weapon_switch") {
             b.native_actions.wheel_weapon_switch = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("LmbMelee") || out.eq_ignore_ascii_case("lmb_melee") {
+            b.native_actions.lmb_melee = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("MeleeGrab") || out.eq_ignore_ascii_case("melee_grab") {
+            b.native_actions.melee_grab =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelTabs") || out.eq_ignore_ascii_case("wheel_tabs") {
+            b.native_actions.wheel_tabs = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelConfirm") || out.eq_ignore_ascii_case("wheel_confirm") {
+            b.native_actions.wheel_confirm =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelPressure") || out.eq_ignore_ascii_case("wheel_pressure") {
+            b.native_actions.wheel_pressure = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("ScriptedTriggerRamp") || out.eq_ignore_ascii_case("scripted_trigger_ramp") {
+            b.native_actions.scripted_ramp_ms = input.trim().parse::<u16>().map_err(|_| err())?.min(5000);
+            continue;
+        }
+        if out.eq_ignore_ascii_case("MenuConfirm") || out.eq_ignore_ascii_case("menu_confirm") {
+            b.native_actions.menu_confirm = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("RadioWheelWS") || out.eq_ignore_ascii_case("radio_wheel_ws") {
+            b.native_actions.radio_wheel_ws = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("MapSwapAX") || out.eq_ignore_ascii_case("map_swap_ax") {
+            b.native_actions.map_swap_ax = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelNextTab") || out.eq_ignore_ascii_case("wheel_next_tab") {
+            b.native_actions.wheel_next_tab =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("FrameWarpAim") || out.eq_ignore_ascii_case("frame_warp_aim") {
+            b.native_actions.frame_warp_aim = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("SpamKey") || out.eq_ignore_ascii_case("spam_key") {
+            b.native_actions.spam_key =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("MenuBack") || out.eq_ignore_ascii_case("menu_back") {
+            b.native_actions.menu_back =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WheelConsume") || out.eq_ignore_ascii_case("wheel_consume") {
+            b.native_actions.wheel_consume =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
+            continue;
+        }
+        let weapon_slot = ["WeaponHandgun", "WeaponShotgun", "WeaponRifle", "WeaponThrown"]
+            .iter()
+            .position(|name| out.eq_ignore_ascii_case(name));
+        if let Some(i) = weapon_slot {
+            b.native_actions.weapon_keys[i] =
+                if is_unbound(input) { 0 } else { primary_key(input).ok_or_else(err)? };
             continue;
         }
         let mut single = || {
@@ -1589,7 +1745,14 @@ fn driving_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         }));
     }
     let mut fire = Vec::new();
-    for vk in driving_fire_keys(b, b.handbrake) {
+    // Under `rb_cap_moved` RB's own key (C) goes first: the on-foot world borrows
+    // this cap for RB (`rb_world_shows_own_key`), and C fires in a car too.
+    let rb_first = rb_cap_moved(b).then(|| {
+        b.buttons.iter().filter_map(|&(vk, bit)| (bit == RIGHT_SHOULDER).then_some(vk))
+            .filter(|&vk| vk != b.horn && vk != b.handbrake && !lean_key(vk))
+            .collect::<Vec<u8>>()
+    }).unwrap_or_default();
+    for vk in rb_first.into_iter().chain(driving_fire_keys(b, b.handbrake)) {
         if !fire.contains(&vk) {
             fire.push(vk);
         }
@@ -1607,6 +1770,144 @@ fn driving_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+/// The Weapon Wheel's key caps under `WheelConsume` / `WheelConfirm`: the X button
+/// (use the quick item) shows RT's key when `WheelConsume` is RT's first key (the
+/// left click), and the A button (put on / remove) shows X's key (Space), the
+/// key that presses A there. The caps are prebuilt per on-foot action, so each
+/// button borrows the look of the action whose key now reaches it.
+fn wheel_caps(b: &Bindings) -> larp_game::prompts::KeyCapLayout {
+    const A_SRC: u8 = 6;
+    const X_SRC: u8 = 7;
+    const LS_SRC: u8 = 10;
+    const RT_SRC: u8 = 12;
+    let na = b.native_actions;
+    let consume = na.wheel_consume != 0 && b.axes[1].first() == Some(&na.wheel_consume);
+    let confirm = na.wheel_confirm != 0
+        && b.buttons.iter().any(|&(vk, bit)| vk == na.wheel_confirm && bit == X);
+    let caps = larp_game::prompts::KeyCapLayout::foot(|source| match source {
+        RT_SRC if consume => X_SRC,
+        X_SRC if confirm => A_SRC,
+        // A's own look goes to a button the wheel does not show, so it cannot
+        // clash with X's look on A.
+        A_SRC if confirm => LS_SRC,
+        other => other,
+    });
+    rb_shows_next_tab_key(b, caps)
+}
+
+/// `WheelNextTab` on the horn's key (E): RB (next tab / option) borrows the
+/// driving horn's look, the only prebuilt cap that names that key.
+fn rb_shows_next_tab_key(
+    b: &Bindings,
+    caps: larp_game::prompts::KeyCapLayout,
+) -> larp_game::prompts::KeyCapLayout {
+    const RB_DEST: u8 = 11;
+    const HORN_SRC: u8 = 10;
+    let na = b.native_actions;
+    if na.wheel_next_tab != 0 && na.wheel_next_tab == b.horn {
+        let horn_on_rb = larp_game::prompts::KeyCapLayout::driving(|source| (source == HORN_SRC).then_some(RB_DEST));
+        caps.with_button_from(horn_on_rb, RB_DEST)
+    } else {
+        caps
+    }
+}
+
+
+
+
+/// `SpamKey` on X's key (Space): A's prompt (the gym's tap ring) borrows X's
+/// on-foot look, the prebuilt cap that names that key.
+fn a_shows_spam_key(
+    b: &Bindings,
+    caps: larp_game::prompts::KeyCapLayout,
+) -> larp_game::prompts::KeyCapLayout {
+    const A_DEST: u8 = 6;
+    const X_SRC: u8 = 7;
+    let spam = b.native_actions.spam_key;
+    let x_first = b.buttons.iter().find(|&&(_, bit)| bit == X).map(|&(vk, _)| vk);
+    if spam != 0 && x_first == Some(spam) {
+        // Swapped, so A's own look does not collide with X's on A.
+        let x_on_a = larp_game::prompts::KeyCapLayout::foot(|source| match source {
+            X_SRC => A_DEST,
+            A_DEST => X_SRC,
+            other => other,
+        });
+        caps.with_button_from(x_on_a, A_DEST)
+    } else {
+        caps
+    }
+}
+
+/// `WheelNextTab` names RB in menus (`bound_keys_of` puts it first in RB's cap),
+/// so RB's own key (C) needs another look elsewhere.
+fn rb_cap_moved(b: &Bindings) -> bool {
+    let next = b.native_actions.wheel_next_tab;
+    let rb_first = b.buttons.iter().find(|&&(_, bit)| bit == RIGHT_SHOULDER).map(|&(vk, _)| vk);
+    next != 0 && next != WHEEL_UP && next != WHEEL_DOWN && rb_first.is_some_and(|vk| vk != next)
+}
+
+/// Outside menus and the map RB (cover, drink, ...) shows its own key (C) through
+/// the driving fire cap, which lists RB's keys first under `rb_cap_moved`,
+/// unless something already chose a look for RB.
+fn rb_world_shows_own_key(
+    b: &Bindings,
+    caps: larp_game::prompts::KeyCapLayout,
+) -> larp_game::prompts::KeyCapLayout {
+    const RB: u8 = 11;
+    // RB's own on-foot look (the layout's identity route) names E now too, so
+    // it is replaced; any other look chosen for RB stays.
+    let own = |label: Option<u8>| label.is_none_or(|source| source == RB);
+    if !rb_cap_moved(b) || !own(caps.foot_label(RB)) || !own(caps.driving_label(RB)) {
+        return caps;
+    }
+    let fire_on_rb = larp_game::prompts::KeyCapLayout::driving(|source| (source == RB).then_some(RB));
+    caps.with_button_from(fire_on_rb, RB)
+}
+/// `MenuBack` on the crouch key (Ctrl): in menus B (back / close) borrows L3's
+/// on-foot look, the prebuilt cap that names that key.
+fn b_shows_menu_back_key(
+    b: &Bindings,
+    caps: larp_game::prompts::KeyCapLayout,
+) -> larp_game::prompts::KeyCapLayout {
+    const B_DEST: u8 = 5;
+    const LS_SRC: u8 = 10;
+    let back = b.native_actions.menu_back;
+    let ls_first = b.buttons.iter().find(|&&(_, bit)| bit == LEFT_STICK).map(|&(vk, _)| vk);
+    if back != 0 && ls_first == Some(back) {
+        // Swapped, so B's own look does not collide with L3's on B.
+        let ls_on_b = larp_game::prompts::KeyCapLayout::foot(|source| match source {
+            LS_SRC => B_DEST,
+            B_DEST => LS_SRC,
+            other => other,
+        });
+        caps.with_button_from(ls_on_b, B_DEST)
+    } else {
+        caps
+    }
+}
+/// `WheelNextTab` is the horn's key and also one of several D-pad Right keys:
+/// the arrow can name D-pad Right in menus and on the map.
+fn dpad_right_moves_next_tab(b: &Bindings, right_keys: &[u8]) -> bool {
+    let next = b.native_actions.wheel_next_tab;
+    next != 0 && next == b.horn && right_keys.contains(&next) && right_keys.iter().any(|&vk| vk != next)
+}
+
+/// Outside menus and the map D-pad Right (Interact) shows the horn's look (E),
+/// since its own cap names the arrow under `dpad_right_moves_next_tab`.
+fn dpad_right_shows_horn_key(
+    b: &Bindings,
+    caps: larp_game::prompts::KeyCapLayout,
+) -> larp_game::prompts::KeyCapLayout {
+    const DPAD_RIGHT: u8 = 1;
+    const HORN_SRC: u8 = 10;
+    let right: Vec<u8> = b.buttons.iter().filter(|&&(_, bit)| bit == RIGHT).map(|&(vk, _)| vk).collect();
+    if dpad_right_moves_next_tab(b, &right) {
+        let horn = larp_game::prompts::KeyCapLayout::driving(|source| (source == HORN_SRC).then_some(DPAD_RIGHT));
+        caps.with_button_from(horn, DPAD_RIGHT)
+    } else {
+        caps
+    }
+}
 fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
     let dedup = |iter: Vec<u8>| -> Vec<u8> {
@@ -1645,9 +1946,30 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::Up, btn(UP)),
         (C::Down, btn(DOWN)),
         (C::Left, btn(LEFT)),
-        (C::Right, btn(RIGHT)),
+        // `WheelNextTab` on the horn key (E) and on D-pad Right too: menus and the
+        // map show this list's first key, so the arrow goes first and the world
+        // borrows the horn's look for E (`dpad_right_shows_horn_key`).
+        (C::Right, {
+            let keys = btn(RIGHT);
+            if dpad_right_moves_next_tab(b, &keys) {
+                dedup(keys.iter().copied().filter(|&vk| vk != b.native_actions.wheel_next_tab)
+                    .chain(std::iter::once(b.native_actions.wheel_next_tab)).collect())
+            } else {
+                keys
+            }
+        }),
         (C::LeftShoulder, btn(LEFT_SHOULDER)),
-        (C::RightShoulder, btn(RIGHT_SHOULDER)),
+        // `WheelNextTab`: menus draw their own RB cap from this list (next tab),
+        // so name that key first there.
+        (C::RightShoulder, {
+            let next = b.native_actions.wheel_next_tab;
+            let keys = btn(RIGHT_SHOULDER);
+            if next != 0 && next != WHEEL_UP && next != WHEEL_DOWN {
+                dedup(std::iter::once(next).chain(keys).collect())
+            } else {
+                keys
+            }
+        }),
         (C::LeftStick, btn(LEFT_STICK)),
         (C::RightStick, btn(RIGHT_STICK)),
         (C::LeftTrigger, axis(0)),
@@ -1883,14 +2205,34 @@ struct AnalogTriggers {
     pressure: [Option<f32>; 2],
     last: Option<Instant>,
     held_over: [bool; 2],
+    /// `WheelPressure`: after a scroll notch in a scripted-trigger minigame
+    /// (lockpick, saw, drill) this side keeps its level when let go instead of
+    /// easing off, so the mouse can hold an exact pressure.
+    sticky: [bool; 2],
+    /// `ScriptedTriggerRamp` (ms); 0 is the stock ramp.
+    ramp_ms: u16,
 }
 
+/// `WheelPressure`: one wheel notch moves the scripted right trigger this much.
+const WHEEL_PRESSURE_STEP: f32 = 0.05;
+
 impl AnalogTriggers {
+    /// A wheel `notches` (positive: up, more pressure) on side `i`; only in
+    /// a scripted-trigger minigame and not while an exact trim is held.
+    fn nudge(&mut self, i: usize, notches: i32) {
+        if self.mode != TriggerMode::Scripted || notches == 0 || self.pressure[i].is_some() {
+            return;
+        }
+        self.level[i] = (self.level[i] + notches as f32 * WHEEL_PRESSURE_STEP).clamp(0.0, 1.0);
+        self.sticky[i] = true;
+    }
+
     fn step(&mut self, now: Instant, mode: TriggerMode, held: [bool; 2], trim: [Option<i8>; 2]) {
         if self.mode != mode {
             self.mode = mode;
             self.pressure = [None; 2];
             self.level = [0.0; 2];
+            self.sticky = [false; 2];
             self.last = None;
         }
         if mode != TriggerMode::Scripted {
@@ -1917,7 +2259,13 @@ impl AnalogTriggers {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
             } else if mode == TriggerMode::Scripted {
-                let rate = if held[i] { 0.8 } else { -0.6 };
+                let (up, down) = if self.ramp_ms > 0 {
+                    let rate = 1000.0 / f32::from(self.ramp_ms);
+                    (rate, -rate)
+                } else {
+                    (0.8, -0.6)
+                };
+                let rate = if held[i] { up } else if self.sticky[i] { 0.0 } else { down };
                 self.level[i] = (self.level[i] + rate * dt).clamp(0.0, 1.0);
             }
         }
@@ -2004,6 +2352,131 @@ struct Mouse {
     last: Option<Instant>,
     last_motion: Option<Instant>,
     centered: bool,
+    /// `LmbMelee`: the left button's click / hold state while unarmed on foot.
+    melee: MeleeClick,
+    /// `LmbMelee`: the last complete on-foot layout (not the stock fallback), so
+    /// a punch keeps reaching reload's button while a grab scrambles the scan.
+    melee_layout: PadLayout,
+}
+
+/// `LmbMelee`: a left hold this long is the title's RT (grab / shove); shorter
+/// clicks are punches (B) only.
+const MELEE_HOLD_MS: u64 = 250;
+/// Each punch presses B this long, then lets go this long before the next.
+const MELEE_PULSE_MS: u64 = 70;
+const MELEE_GAP_MS: u64 = 40;
+/// Punches waiting while clicks are spammed, at most.
+const MELEE_QUEUE_MAX: u8 = 4;
+
+/// What the left button and `MeleeGrab` do this poll under `LmbMelee`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeleeOut {
+    /// Press B (punch).
+    punch: bool,
+    /// Let the left button reach RT (its normal trigger).
+    trigger: bool,
+    /// Hold RT for the grab (`MeleeGrab` down, or its minimum hold after a tap).
+    hold_rt: bool,
+}
+
+/// `LmbMelee` (on foot and unarmed): a short left click, or spammed clicks, are
+/// punches (B) only, sent as the click ends. Holding the left button past
+/// `MELEE_HOLD_MS` is the title's own RT action (grab / shove) with no punch, with
+/// or without `MeleeGrab`. The right button down at any point of a left hold (aim, or both
+/// triggers at the gym) makes that hold a plain RT from then on, without punching.
+///
+/// `MeleeGrab` (e.g. Mouse4) is the grab: RT held while it is down and for at
+/// least `MELEE_GRAB_RT_MS` after a tap, since the title grabs on a held RT. It
+/// opens a window, kept open `MELEE_GRAB_WINDOW_MS` after it or after the last
+/// left click in it, where each left click is the reload key's press alone (a B
+/// pulse sent as it goes down, no RT), the title's strike on a held character.
+#[derive(Default)]
+struct MeleeClick {
+    down_at: Option<u64>,
+    held_long: bool,
+    blocked: bool,
+    pending: u8,
+    pulse_until: Option<u64>,
+    free_at: u64,
+    grab_until: Option<u64>,
+    grab_was: bool,
+    hold_rt_until: Option<u64>,
+    lmb_was: bool,
+}
+
+/// How long the grab window stays open after `MeleeGrab` or the last left click in it.
+const MELEE_GRAB_WINDOW_MS: u64 = 2500;
+/// A `MeleeGrab` tap holds RT at least this long.
+const MELEE_GRAB_RT_MS: u64 = 600;
+
+impl MeleeClick {
+    fn step(&mut self, ms: u64, enabled: bool, lmb: bool, rmb: bool, grab: bool) -> MeleeOut {
+        if !enabled {
+            *self = Self { grab_was: grab, ..Self::default() };
+            return MeleeOut { punch: false, trigger: true, hold_rt: false };
+        }
+        if grab && !self.grab_was {
+            self.hold_rt_until = Some(ms + MELEE_GRAB_RT_MS);
+        }
+        self.grab_was = grab;
+        let pressed = lmb && !self.lmb_was;
+        self.lmb_was = lmb;
+        if grab {
+            self.grab_until = Some(ms + MELEE_GRAB_WINDOW_MS);
+        }
+        let hold_rt = grab || self.hold_rt_until.is_some_and(|until| ms < until);
+        if self.grab_until.is_some_and(|until| ms < until) {
+            if lmb {
+                self.grab_until = Some(ms + MELEE_GRAB_WINDOW_MS);
+            }
+            // A click in the window is the reload key's press alone (B: the title's
+            // strike on a held pedestrian, as R does), sent as it goes down for
+            // MELEE_PULSE_MS (a bare click is shorter than a frame at 30 fps);
+            // spammed clicks queue. RT from the click would break the hold's
+            // strikes, so the left button stays off RT here.
+            if pressed && self.pending < MELEE_QUEUE_MAX {
+                self.pending += 1;
+            }
+            self.down_at = None;
+            self.held_long = false;
+            self.blocked = false;
+            return MeleeOut { punch: self.pulse(ms), trigger: false, hold_rt };
+        }
+        self.grab_until = None;
+        if lmb {
+            if rmb {
+                self.blocked = true;
+            }
+            let start = *self.down_at.get_or_insert(ms);
+            if !self.blocked && ms.saturating_sub(start) >= MELEE_HOLD_MS {
+                self.held_long = true;
+            }
+        } else {
+            if self.down_at.is_some() && !self.blocked && !self.held_long && self.pending < MELEE_QUEUE_MAX {
+                self.pending += 1;
+            }
+            self.down_at = None;
+            self.held_long = false;
+            self.blocked = false;
+        }
+        MeleeOut { punch: self.pulse(ms), trigger: lmb && (self.blocked || self.held_long), hold_rt }
+    }
+
+    fn pulse(&mut self, ms: u64) -> bool {
+        if let Some(until) = self.pulse_until {
+            if ms < until {
+                return true;
+            }
+            self.pulse_until = None;
+            self.free_at = until + MELEE_GAP_MS;
+        }
+        if ms >= self.free_at && self.pending > 0 {
+            self.pending -= 1;
+            self.pulse_until = Some(ms + MELEE_PULSE_MS);
+            return true;
+        }
+        false
+    }
 }
 
 fn mouse() -> MutexGuard<'static, Mouse> {
@@ -2123,6 +2596,26 @@ struct GameplayControls {
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
+    /// `LmbMelee` decided this poll's left click is a punch (B).
+    melee: bool,
+    /// `LmbMelee`: the pad buttons a punch presses, already routed (from
+    /// `Mouse::melee_layout`); 0 routes B with this poll's layout instead.
+    melee_bits: u32,
+    /// `LmbMelee`: the left button does not press RT this poll (a short click
+    /// is a punch only; a long hold lets it through for grab / shove).
+    skip_lmb_trigger: bool,
+    /// `MeleeGrab`: hold RT this poll (the grab, including a tap's minimum hold).
+    hold_rt: bool,
+    /// `MapSwapAX`: the map is open; A's and X's keys swap.
+    map_swap: bool,
+    /// `MenuConfirm`: a menu other than the map is open; `WheelConfirm` is A there.
+    menu_confirm: bool,
+    /// `MenuBack`: a menu other than the map is open; that key is B there.
+    menu_back: bool,
+    /// `SpamKey`: a scripted-trigger minigame is up; that key is A there.
+    spam: bool,
+    /// A menu other than the map is open: `WheelNextTab` is RB (next tab) there too.
+    menu_tabs: bool,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2212,6 +2705,23 @@ fn eval_pad(
         0
     };
 
+    // Also in menus under `MenuConfirm`: Space selects there instead of X (photo mode).
+    let wheel_confirm_vk = if (in_world && radial_wheel) || gameplay_controls.menu_confirm {
+        b.native_actions.wheel_confirm
+    } else {
+        0
+    };
+    let wheel_consume_vk = if in_world && radial_wheel { b.native_actions.wheel_consume } else { 0 };
+    // `MenuBack`: in menus (not the map) that key is B, back / close.
+    let menu_back_vk = if gameplay_controls.menu_back { b.native_actions.menu_back } else { 0 };
+    // `SpamKey`: in a scripted-trigger minigame that key is A (the rep / tap ring).
+    let spam_vk = if gameplay_controls.spam { b.native_actions.spam_key } else { 0 };
+    let wheel_next_vk = if (in_world && radial_wheel) || gameplay_controls.menu_tabs {
+        b.native_actions.wheel_next_tab
+    } else {
+        0
+    };
+
     // A direct binding on the auto-sprint key would fill every gap between
     // taps (#874). Keep independent A keys, including the other modifier side.
     let button_held = |vk, bit| {
@@ -2233,9 +2743,46 @@ fn eval_pad(
                 && !(yaw_right_vk != 0 && vk == yaw_right_vk)
                 && !(shoot_fallback_vk != 0 && vk == shoot_fallback_vk)
                 && !(suppress_shoulder_vk != 0 && vk == suppress_shoulder_vk)
+                && !(wheel_confirm_vk != 0 && vk == wheel_confirm_vk)
+                && !(wheel_consume_vk != 0 && vk == wheel_consume_vk)
+                && !(menu_back_vk != 0 && vk == menu_back_vk)
+                && !(spam_vk != 0 && vk == spam_vk)
+                && !(wheel_next_vk != 0 && vk == wheel_next_vk)
                 && button_held(vk, bit)
         })
         .fold(0, |v, &(_, bit)| v | bit);
+    if wheel_consume_vk != 0 && held(wheel_consume_vk) {
+        buttons |= X;
+    }
+    if wheel_next_vk != 0 && held(wheel_next_vk) {
+        buttons |= RIGHT_SHOULDER;
+    }
+    if gameplay_controls.map_swap {
+        let (a, x) = (buttons & A != 0, buttons & X != 0);
+        buttons = (buttons & !(A | X)) | if a { X } else { 0 } | if x { A } else { 0 };
+    }
+    // In the Weapon Wheel: `WheelConfirm` is A (select / put on) instead of its own
+    // buttons, and with `WheelTabs` a scroll notch either way is RB (next tab).
+    if wheel_confirm_vk != 0 && held(wheel_confirm_vk) {
+        buttons |= A;
+    }
+    if spam_vk != 0 && held(spam_vk) {
+        buttons |= A;
+    }
+    if menu_back_vk != 0 && held(menu_back_vk) {
+        buttons |= B;
+    }
+    if in_world && radial_wheel && b.native_actions.wheel_tabs {
+        // Down is RB (next). Up is LB (previous), unless LB is already held by a
+        // key: that is the Weapon Wheel kept open on Q, where a second LB press
+        // cannot register, so up is RB there too (its two tabs alternate).
+        let lb_held = buttons & LEFT_SHOULDER != 0;
+        if held(WHEEL_DOWN) || (held(WHEEL_UP) && lb_held) {
+            buttons |= RIGHT_SHOULDER;
+        } else if held(WHEEL_UP) {
+            buttons |= LEFT_SHOULDER;
+        }
+    }
 
     // Only purpose-specific vehicle actions follow the active layout. An
     // additional manual LS (e.g. nitro on Num2) remains a literal pad click.
@@ -2260,11 +2807,24 @@ fn eval_pad(
         u8::from(vks.iter().copied().any(|vk| !skip_vk.contains(&vk) && other_held(vk))) as f32
     };
     let yaw_skip = [yaw_left_vk, yaw_right_vk];
+    let lmb_skip = [1u8];
+    let consume_skip = [wheel_consume_vk];
     let trigger = |i: usize| {
-        if gameplay_controls.blocked_triggers[i] {
+        if i == 1 && gameplay_controls.hold_rt {
+            1.0
+        } else if gameplay_controls.blocked_triggers[i] {
             0.0
         } else {
-            axis_any(&b.axes[i], if piloting { &yaw_skip } else { &[] })
+            let skip: &[u8] = if i == 1 && gameplay_controls.skip_lmb_trigger {
+                &lmb_skip
+            } else if wheel_consume_vk != 0 {
+                &consume_skip
+            } else if piloting {
+                &yaw_skip
+            } else {
+                &[]
+            };
+            axis_any(&b.axes[i], skip)
         }
     };
     let lt_base = trigger(0);
@@ -2272,21 +2832,36 @@ fn eval_pad(
     let move_left = axis_any(&b.axes[2], &[]);
     let move_right = axis_any(&b.axes[3], &[]);
     let axis = |vks: &[u8]| f32::from(u8::from(vks.iter().copied().any(&held)));
-    let move_down = axis(&b.axes[4]);
-    let move_up = axis(&b.axes[5]);
+    let mut move_down = axis(&b.axes[4]);
+    let mut move_up = axis(&b.axes[5]);
     let look_left = axis_any(&b.axes[6], &[]);
     let look_right = axis_any(&b.axes[7], &[]);
-    let look_down = axis_any(&b.axes[8], &[]);
-    let look_up = axis_any(&b.axes[9], &[]);
+    let mut look_down = axis_any(&b.axes[8], &[]);
+    let mut look_up = axis_any(&b.axes[9], &[]);
+    // `RadioWheelWS`: the radio wheel (the quick-select wheel held open on D-pad
+    // Left, e.g. Tab) takes W / S for its vertical selector (right stick up:
+    // vehicle, down: on demand) instead of moving or driving.
+    if in_world && radial_wheel && b.native_actions.radio_wheel_ws && buttons & LEFT != 0 {
+        look_up = look_up.max(move_up);
+        look_down = look_down.max(move_down);
+        move_up = 0.0;
+        move_down = 0.0;
+    }
 
     // A synthesized A sprint follows the active layout. The optional L3 modes
     // explicitly request a controller stick click and are kept as configured.
     let mut left_trigger = lt_base;
     let mut right_trigger = rt_base;
     if in_world && seat == Seat::None && !radial_wheel && !quick_nav_held {
+        // `LmbMelee`: the left click also punches (B, GTA VI's unarmed melee), routed like the other
+        // on-foot buttons so a custom pad layout still lands on melee.
+        let melee = if gameplay_controls.melee && gameplay_controls.melee_bits == 0 { B } else { 0 };
         (buttons, left_trigger, right_trigger) =
-            gameplay_controls.route(buttons | (sprint_buttons & A), lt_base, rt_base);
+            gameplay_controls.route(buttons | melee | (sprint_buttons & A), lt_base, rt_base);
         buttons |= sprint_buttons & !A;
+        if gameplay_controls.melee {
+            buttons |= gameplay_controls.melee_bits;
+        }
     } else {
         buttons |= sprint_buttons;
     }
@@ -2490,12 +3065,21 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
     let aiming = b.axes[0].iter().copied().any(&held);
+    // `FrameWarpAim`: only when the game runs with `frame_warp = on`; otherwise skipped.
+    if larp_gpu::framewarp::active() {
+        larp_gpu::framewarp::set_aim_gate(b.native_actions.frame_warp_aim, aiming);
+    }
     let camera_locked = in_world && !unlocked && !radial_wheel
         && (context == StickContext::Minigame
             || (actual_seat == Seat::None && !aiming && !true_cinematic
                 && (context == StickContext::Inferred
                     || (context == StickContext::Idle && native_eligible
-                        && crate::mouselook::camera_locked_for_minigame()))));
+                        && crate::mouselook::camera_locked_for_minigame())))
+            // `WheelPressure`: a scripted-trigger minigame (saw, lockpick, drill)
+            // steers its right stick with the mouse even while the title leaves
+            // camera look on, and whatever the aim key does.
+            || (actual_seat == Seat::None && b.native_actions.wheel_pressure
+                && crate::native_actions::minigame_triggers_active()));
     let pos_mode = positional_mode(
         radial_wheel && (native_eligible || (!crate::mouselook::installed() && !unlocked && ui == UiMode::None)),
         rs_mouse || (!crate::mouselook::installed() && !unlocked && rs_mouse_held),
@@ -2570,7 +3154,19 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         rs_mouse_held,
     );
     let analog = mode == TriggerMode::Scripted;
+    m.triggers.ramp_ms = b.native_actions.scripted_ramp_ms;
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
+    // `WheelPressure`: notches taken by the window procedure in a scripted-trigger
+    // minigame set RT's pressure; anywhere else they are dropped.
+    PRESSURE_WHEEL_ON.store(b.native_actions.wheel_pressure, Relaxed);
+    if analog {
+        // Whole notches only; a smooth wheel's remainder waits for the rest.
+        let notches = PRESSURE_WHEEL.load(Relaxed) / WHEEL_DELTA;
+        PRESSURE_WHEEL.fetch_sub(notches * WHEEL_DELTA, Relaxed);
+        m.triggers.nudge(1, notches);
+    } else {
+        PRESSURE_WHEEL.store(0, Relaxed);
+    }
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
     let mut gameplay_controls = GameplayControls::default();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
@@ -2583,7 +3179,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.routing = HeldLayout::default();
         PadLayout::default()
     };
-    let caps = if on_foot {
+    // A grab reports crouch and reload on one button; the layout check then falls
+    // back to the stock layout, which would send the punch to B. Keep the last
+    // complete preset for the punch.
+    if on_foot && selected != PadLayout::default() {
+        m.melee_layout = selected;
+    }
+    let base_caps = if on_foot {
         gameplay_controls.layout = selected;
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
@@ -2595,6 +3197,106 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         b.flight.caps
     } else {
         larp_game::prompts::KeyCapLayout::default()
+    };
+    // `LmbMelee`: only in plain on-foot play (`on_foot` already leaves out the
+    // weapon wheel, quick navigation, cinematic cameras and scripted-trigger
+    // minigames such as the gym). The step runs every poll so a left hold that
+    // met the right button stays blocked even if the context changes mid-hold.
+    // Not gated on the positional stick: while a pedestrian is held the title
+    // locks and unlocks its look every fraction of a second, which turns the
+    // locked-camera stick on and off; real stick minigames (lockpicking and the
+    // like) are already out through `on_foot`.
+    // A scripted RT hold prompt (hand saw, cutting a lock) wants the click as
+    // RT; a punch there is B, the prompt's exit.
+    // Scripted mission cameras on foot (a fight inside a moving train) read as a
+    // cinematic camera; only the true cinematic directors (no control) stop the punch.
+    let melee_foot = foot_gameplay && !true_cinematic && !minigame_override && !analog;
+    let melee_wanted = melee_foot && !unlocked && b.native_actions.lmb_melee
+        && !crate::native_actions::script_rt_prompt_active();
+    let unarmed = melee_wanted && crate::vehicle::is_unarmed() == Some(true);
+    let grab_vk = b.native_actions.melee_grab;
+    let grab = grab_vk != 0 && held(grab_vk);
+    if grab && !m.melee.grab_was {
+        tracing::info!(
+            on_foot, melee_wanted, unarmed, foot_gameplay, any_cinematic, minigame_override, analog,
+            ?actual_seat, in_world, radial_wheel, quick_nav, ?context, unlocked,
+            "LmbMelee: grab key pressed"
+        );
+    }
+    // Log once whenever the reason LmbMelee is off changes (1 world, 2 seat, 3 cinematic,
+    // 4 minigame, 5 scripted triggers, 6 cursor unlocked, 7 scripted RT prompt).
+    let off_reason = if !b.native_actions.lmb_melee {
+        0
+    } else if !gameplay {
+        1
+    } else if actual_seat != Seat::None {
+        2
+    } else if true_cinematic {
+        3
+    } else if minigame_override {
+        4
+    } else if analog {
+        5
+    } else if unlocked {
+        6
+    } else if crate::native_actions::script_rt_prompt_active() {
+        7
+    } else {
+        0
+    };
+    // A static, not `Mouse`: the mouse state is reset on every poll while loading.
+    static LAST_OFF_REASON: AtomicU8 = AtomicU8::new(0);
+    if LAST_OFF_REASON.swap(off_reason, Relaxed) != off_reason {
+        tracing::info!(off_reason, in_world, radial_wheel, quick_nav, ?actual_seat, true_cinematic, "LmbMelee: availability changed");
+    }
+    let melee = m.melee.step(ms, unarmed, held(1), aiming || held(2), grab);
+    gameplay_controls.melee = melee.punch;
+    gameplay_controls.melee_bits = route_bits(m.melee_layout, B);
+    gameplay_controls.skip_lmb_trigger = !melee.trigger;
+    gameplay_controls.hold_rt = melee.hold_rt;
+    // `MapSwapAX`: the map (found directly: with `MenuMouse = 0` it is not a UI mode).
+    let on_map = crate::mouselook::map_active();
+    gameplay_controls.map_swap = b.native_actions.map_swap_ax && on_map;
+    // `WheelNextTab` also turns the tabs of the title's menus (pause, settings)
+    // and of the map, where it shows E for its next tab: the legend panel there
+    // (D-pad Right) keeps its other keys (the Right arrow).
+    let in_menu = !on_map && crate::mouselook::menu_or_paused().is_some();
+    gameplay_controls.menu_tabs = b.native_actions.wheel_next_tab != 0 && (in_menu || on_map);
+    gameplay_controls.menu_confirm = b.native_actions.menu_confirm && in_menu;
+    gameplay_controls.menu_back = b.native_actions.menu_back != 0 && in_menu;
+    // `SpamKey` also in on-foot interactions with the camera locked (fridge, drink,
+    // sit): the title flips their pad layout between the player's preset and the
+    // stock one, so without a route Space would reach A only half the time. Only
+    // while no layout route is applied, which would move A elsewhere.
+    let interaction = in_world && actual_seat == Seat::None && !radial_wheel && !quick_nav
+        && crate::mouselook::camera_locked_for_minigame()
+        && gameplay_controls.layout == PadLayout::default();
+    gameplay_controls.spam = b.native_actions.spam_key != 0 && (analog || interaction) && in_world;
+    // Our overlays (map, menu tabs, wheels) win over the upstream selection.
+    use larp_game::prompts::KeyCapLayout;
+    let caps = if gameplay_controls.map_swap {
+        // A shows X's key (Space) and X shows A's (Shift).
+        KeyCapLayout::foot(|source| match source {
+            6 => 7,
+            7 => 6,
+            other => other,
+        })
+    } else if gameplay_controls.menu_tabs {
+        let caps = rb_shows_next_tab_key(b, KeyCapLayout::default());
+        if gameplay_controls.menu_back { b_shows_menu_back_key(b, caps) } else { caps }
+    } else if gameplay_controls.spam {
+        a_shows_spam_key(b, base_caps)
+    } else if in_world && radial_wheel {
+        wheel_caps(b)
+    } else {
+        base_caps
+    };
+    // Menus and the map name D-pad Right by its arrow (E is their next tab);
+    // everywhere else it is Interact and keeps showing E.
+    let caps = if in_menu || on_map {
+        caps
+    } else {
+        rb_world_shows_own_key(b, dpad_right_shows_horn_key(b, caps))
     };
     caps.show();
     if gameplay && !analog {
@@ -5059,5 +5761,564 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn lmb_melee_parses_and_is_off_by_default() {
+        assert!(!parse("RT = Mouse1\n").unwrap().native_actions.lmb_melee);
+        assert!(parse("LmbMelee = 1\nRT = Mouse1\n").unwrap().native_actions.lmb_melee);
+        assert!(parse("lmb_melee = 1\nRT = Mouse1\n").unwrap().native_actions.lmb_melee);
+    }
+
+    #[test]
+    fn lmb_melee_short_click_punches_and_hold_grabs() {
+        let out = |punch, trigger| MeleeOut { punch, trigger, hold_rt: false };
+        let none = out(false, false);
+
+        // A short click: nothing while down, then one punch pulse as it ends.
+        let mut c = MeleeClick::default();
+        assert_eq!(c.step(0, true, true, false, false), none);
+        assert_eq!(c.step(100, true, true, false, false), none);
+        assert_eq!(c.step(108, true, false, false, false), out(true, false));
+        assert_eq!(c.step(170, true, false, false, false), out(true, false));
+        assert_eq!(c.step(180, true, false, false, false), none);
+
+        // A hold past MELEE_HOLD_MS: RT (grab / shove) and never a punch.
+        let mut c = MeleeClick::default();
+        assert_eq!(c.step(0, true, true, false, false), none);
+        assert_eq!(c.step(MELEE_HOLD_MS - 1, true, true, false, false), none);
+        assert_eq!(c.step(MELEE_HOLD_MS, true, true, false, false), out(false, true));
+        assert_eq!(c.step(900, true, true, false, false), out(false, true));
+        assert_eq!(c.step(908, true, false, false, false), none);
+        assert_eq!(c.step(1100, true, false, false, false), none);
+
+        // Spammed clicks: every click is a punch, one pulse after another.
+        let mut c = MeleeClick::default();
+        let mut punches = 0;
+        let mut was = false;
+        for ms in (0..1200).step_by(8) {
+            let down = (ms / 60) % 2 == 0 && ms < 480; // 4 clicks of 60 ms
+            let p = c.step(ms, true, down, false, false).punch;
+            if p && !was {
+                punches += 1;
+            }
+            was = p;
+        }
+        assert_eq!(punches, 4);
+
+        // The right button during a left hold (gym, aiming): plain RT, no punch.
+        let mut c = MeleeClick::default();
+        assert_eq!(c.step(0, true, true, true, false), out(false, true));
+        assert_eq!(c.step(50, true, true, false, false), out(false, true));
+        assert_eq!(c.step(60, true, false, false, false), none);
+        let mut c = MeleeClick::default();
+        assert_eq!(c.step(0, true, true, false, false), none);
+        assert_eq!(c.step(30, true, true, true, false), out(false, true));
+        assert_eq!(c.step(80, true, false, false, false), none);
+
+        // Armed, in a vehicle or the option off: the left button is RT as before.
+        let mut c = MeleeClick::default();
+        assert_eq!(c.step(0, false, true, false, false), out(false, true));
+        assert_eq!(c.step(8, false, false, false, false), out(false, true));
+    }
+
+    #[test]
+    fn melee_grab_opens_a_window_where_clicks_choke() {
+        let out = |punch, trigger, hold_rt| MeleeOut { punch, trigger, hold_rt };
+        let none = out(false, false, false);
+        let step = |c: &mut MeleeClick, ms, lmb, grab| c.step(ms, true, lmb, false, grab);
+        let mut c = MeleeClick::default();
+        // A Mouse4 tap holds RT for MELEE_GRAB_RT_MS (the title grabs on a held RT).
+        assert_eq!(step(&mut c, 0, false, true), out(false, false, true));
+        assert_eq!(step(&mut c, 60, false, false), out(false, false, true));
+        assert_eq!(step(&mut c, MELEE_GRAB_RT_MS - 8, false, false), out(false, false, true));
+        assert_eq!(step(&mut c, MELEE_GRAB_RT_MS, false, false), none);
+        // Held longer, RT stays held as long as Mouse4 is down.
+        let mut h = MeleeClick::default();
+        step(&mut h, 0, false, true);
+        assert_eq!(step(&mut h, 1500, false, true), out(false, false, true));
+        // In the window each click is a punch pulse alone (R's strike, no RT) from the moment it goes
+        // down, lasting MELEE_PULSE_MS even for a click shorter than a frame.
+        assert_eq!(step(&mut c, 700, true, false), out(true, false, false));
+        assert_eq!(step(&mut c, 708, false, false), out(true, false, false));
+        assert_eq!(step(&mut c, 700 + MELEE_PULSE_MS, false, false), none);
+        // Fast spam of very short clicks: every click is one punch, queued.
+        let mut punches = 0;
+        let mut was = false;
+        for ms in (1000..1800).step_by(8) {
+            let down = ms == 1000 || ms == 1040 || ms == 1080 || ms == 1120;
+            let p = step(&mut c, ms, down, false).punch;
+            if p && !was {
+                punches += 1;
+            }
+            was = p;
+        }
+        assert_eq!(punches, 4);
+        // Each click keeps the window open; it closes MELEE_GRAB_WINDOW_MS after the last.
+        let last = 1120 + MELEE_GRAB_WINDOW_MS - 8;
+        assert_eq!(step(&mut c, last, true, false), out(true, false, false));
+        assert_eq!(step(&mut c, last + 8, false, false), out(true, false, false));
+        // After the window a short click is a punch only, and a long left hold still
+        // grabs (RT) alongside MeleeGrab.
+        let later = last + MELEE_GRAB_WINDOW_MS + 8;
+        assert_eq!(step(&mut c, later, true, false), none);
+        assert_eq!(step(&mut c, later + 60, false, false), out(true, false, false));
+        let hold = later + 1000;
+        assert_eq!(step(&mut c, hold, true, false), none);
+        assert_eq!(step(&mut c, hold + MELEE_HOLD_MS, true, false), out(false, true, false));
+        assert_eq!(step(&mut c, hold + MELEE_HOLD_MS + 8, false, false), none);
+        // Being armed (or the option off) clears the window and the hold.
+        let mut c = MeleeClick::default();
+        step(&mut c, 0, false, true);
+        assert_eq!(c.step(8, false, true, false, false), out(false, true, false));
+        assert_eq!(step(&mut c, 16, true, false), none);
+    }
+
+    #[test]
+    fn melee_grab_parses() {
+        assert_eq!(parse("MeleeGrab = Mouse4\nRT = Mouse1, Mouse4\n").unwrap().native_actions.melee_grab, 5);
+        assert_eq!(parse("RT = Mouse1\n").unwrap().native_actions.melee_grab, 0);
+    }
+
+    #[test]
+    fn lmb_melee_adds_b_on_foot_only() {
+        let b = parse("LmbMelee = 1\nRT = Mouse1\nLT = Mouse2\nX = Space\nB = R\n").unwrap();
+        let run = |seat, melee| {
+            eval_pad(
+                &b,
+                |vk| vk == 1,
+                &[],
+                seat,
+                false,
+                false,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                GameplayControls { melee, ..Default::default() },
+            )
+        };
+        // The punch is B (GTA VI's unarmed melee), never X (jump).
+        let punch = run(Seat::None, true);
+        assert_eq!(punch.buttons & (B | X), B);
+        assert_eq!(punch.right_trigger, 1.0);
+        assert_eq!(run(Seat::None, false).buttons & B, 0);
+        // In a vehicle the on-foot route does not run: no B from the left click.
+        assert_eq!(run(Seat::Driver, true).buttons & B, 0);
+        // A short click held down: the left button stays off RT (no grab / shove).
+        let short = eval_pad(
+            &b,
+            |vk| vk == 1,
+            &[],
+            Seat::None,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls { skip_lmb_trigger: true, ..Default::default() },
+        );
+        assert_eq!((short.right_trigger, short.buttons & B), (0.0, 0));
+    }
+
+    #[test]
+    fn wheel_tabs_confirm_and_weapon_keys_parse() {
+        let b = parse(
+            "WheelTabs = 1\nWheelConfirm = Space\nWeaponHandgun = 1\nWeaponShotgun = 2\nWeaponRifle = 3\nWeaponThrown = 4\nRT = Mouse1\n",
+        )
+        .unwrap();
+        assert!(b.native_actions.wheel_tabs);
+        assert_eq!(b.native_actions.wheel_confirm, 0x20);
+        assert_eq!(b.native_actions.weapon_keys, [b'1', b'2', b'3', b'4']);
+        let off = parse("WheelConfirm = none\nWeaponThrown = none\nRT = Mouse1\n").unwrap();
+        assert!(!off.native_actions.wheel_tabs);
+        assert_eq!((off.native_actions.wheel_confirm, off.native_actions.weapon_keys), (0, [0; 4]));
+    }
+
+    #[test]
+    fn weapon_wheel_caps_name_the_left_click_and_space() {
+        let b = parse("WheelConsume = Mouse1\nWheelConfirm = Space\nX = Space\nA = Shift\nRT = Mouse1, Mouse5\n").unwrap();
+        let caps = wheel_caps(&b);
+        // X (use the quick item) shows RT's key (LMB); A (put on / remove) shows X's (Space).
+        assert_eq!(caps.foot_label(7), Some(12));
+        assert_eq!(caps.foot_label(6), Some(7));
+        // Without the options the wheel keeps the usual caps.
+        let plain = parse("X = Space\nA = Shift\nRT = Mouse1\n").unwrap();
+        assert_eq!(wheel_caps(&plain), larp_game::prompts::KeyCapLayout::foot(|s| s));
+    }
+
+    #[test]
+    fn radio_wheel_ws_menu_tabs_and_map_only_mouse() {
+        let b = parse(
+            "RadioWheelWS = 1\nWheelNextTab = E\nHorn = E\nDpadLeft = Tab, Left\nDpadRight = E, Right\nLB = Q\nRB = C\nMoveUp = W\nMoveDown = S\nRT = Mouse1\nMenuMouse = map\n",
+        )
+        .unwrap();
+        assert!(b.native_actions.radio_wheel_ws);
+        assert!(b.aim.menus && b.aim.map_only);
+        let pad = |down: &'static [u8], radial, controls: GameplayControls| {
+            eval_pad(
+                &b,
+                |vk| down.contains(&vk),
+                &[],
+                Seat::None,
+                false,
+                radial,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                controls,
+            )
+        };
+        let plain = GameplayControls::default();
+        // Radio wheel (held on Tab): W is the selector up, S down; nobody walks.
+        let up = pad(&[0x09, b'W'], true, plain);
+        assert_eq!((up.right_y, up.left_y), (1.0, 0.0));
+        let down = pad(&[0x09, b'S'], true, plain);
+        assert_eq!((down.right_y, down.left_y), (-1.0, 0.0));
+        // Weapon wheel (held on Q) and the world: W still walks.
+        assert_eq!(pad(&[b'Q', b'W'], true, plain).left_y, 1.0);
+        assert_eq!(pad(&[b'W'], false, plain).left_y, 1.0);
+        // In a menu E is RB (next tab), not D-pad Right; elsewhere it stays D-pad Right.
+        let menu = GameplayControls { menu_tabs: true, ..Default::default() };
+        assert_eq!(pad(&[b'E'], false, menu).buttons & (RIGHT_SHOULDER | RIGHT), RIGHT_SHOULDER);
+        assert_eq!(pad(&[b'E'], false, plain).buttons & (RIGHT_SHOULDER | RIGHT), RIGHT);
+        // The menu's RB cap is E (the horn's look).
+        assert_eq!(rb_shows_next_tab_key(&b, larp_game::prompts::KeyCapLayout::default()).driving_label(11), Some(10));
+        // MenuMouse 0 / 1 keep their meaning.
+        let off = parse("MenuMouse = 0\nRT = Mouse1\n").unwrap();
+        assert!(!off.aim.menus && !off.aim.map_only);
+        let on = parse("MenuMouse = 1\nRT = Mouse1\n").unwrap();
+        assert!(on.aim.menus && !on.aim.map_only);
+    }
+
+    #[test]
+    fn map_swap_ax_swaps_space_and_shift_on_the_map_only() {
+        let b = parse("MapSwapAX = 1\nA = Shift, Enter\nX = Space, X\nRT = Mouse1\n").unwrap();
+        assert!(b.native_actions.map_swap_ax);
+        let run = |key: u8, map| {
+            eval_pad(
+                &b,
+                |vk| vk == key,
+                &[],
+                Seat::None,
+                false,
+                false,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                GameplayControls { map_swap: map, ..Default::default() },
+            )
+            .buttons
+                & (A | X)
+        };
+        // On the map: Space (X's key) is A "set destination", Shift (A's key) is X "add marker".
+        assert_eq!(run(0x20, true), A);
+        assert_eq!(run(0x10, true), X);
+        // Elsewhere nothing changes.
+        assert_eq!(run(0x20, false), X);
+        assert_eq!(run(0x10, false), A);
+        assert!(!parse("RT = Mouse1\n").unwrap().native_actions.map_swap_ax);
+    }
+
+    #[test]
+    fn wheel_next_tab_e_is_rb_in_the_wheel_only_and_shows_e() {
+        let b = parse("WheelNextTab = E\nHorn = E\nDpadRight = E, Right\nRB = C\nRT = Mouse1\n").unwrap();
+        assert_eq!(b.native_actions.wheel_next_tab, b'E');
+        let run = |radial| {
+            eval_pad(
+                &b,
+                |vk| vk == b'E',
+                &[],
+                Seat::None,
+                false,
+                radial,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                GameplayControls::default(),
+            )
+        };
+        // In the wheel E is RB (next tab / option) and not D-pad Right.
+        assert_eq!(run(true).buttons & (RIGHT_SHOULDER | RIGHT), RIGHT_SHOULDER);
+        // Outside it E keeps D-pad Right (interact).
+        assert_eq!(run(false).buttons & (RIGHT_SHOULDER | RIGHT), RIGHT);
+        // In a car outside the wheel E is still the horn (LS), not RB.
+        let car = eval_pad(
+            &b,
+            |vk| vk == b'E',
+            &[],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls::default(),
+        );
+        assert_eq!(car.buttons & (RIGHT_SHOULDER | LEFT_STICK), LEFT_STICK);
+        // The wheel's RB cap is the horn's driving look (the key E).
+        assert_eq!(wheel_caps(&b).driving_label(11), Some(10));
+    }
+
+    #[test]
+    fn weapon_wheel_left_click_consumes_with_x() {
+        let b = parse("WheelConsume = Mouse1\nWheelConfirm = Space\nX = Space\nRT = Mouse1\n").unwrap();
+        assert_eq!(b.native_actions.wheel_consume, 1);
+        let run = |radial| {
+            eval_pad(
+                &b,
+                |vk| vk == 1,
+                &[],
+                Seat::None,
+                false,
+                radial,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                GameplayControls::default(),
+            )
+        };
+        // In the wheel: the left click is X (use the quick item), not RT.
+        let wheel = run(true);
+        assert_eq!((wheel.buttons & X, wheel.right_trigger), (X, 0.0));
+        // Outside it: the left click is RT as always.
+        let world = run(false);
+        assert_eq!((world.buttons & X, world.right_trigger), (0, 1.0));
+    }
+
+    #[test]
+    fn weapon_wheel_space_is_a_and_scroll_is_rb() {
+        let b = parse("WheelTabs = 1\nWheelConfirm = Space\nX = Space\nA = Shift\nRB = C\nLB = Q\nRT = Mouse1\n").unwrap();
+        let run = |down: &'static [u8], radial| {
+            eval_pad(
+                &b,
+                |vk| down.contains(&vk),
+                &[],
+                Seat::None,
+                false,
+                radial,
+                UiMode::None,
+                PadState::default(),
+                0,
+                [0.0; 2],
+                GameplayControls::default(),
+            )
+        };
+        // In the wheel: Space selects (A) and does not jump (X).
+        let confirm = run(&[0x20], true);
+        assert_eq!(confirm.buttons & (A | X), A);
+        // Out of the wheel: Space jumps as before.
+        assert_eq!(run(&[0x20], false).buttons & (A | X), X);
+        let shoulders = |down: &'static [u8], radial| run(down, radial).buttons & (LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Radio wheel (opened without LB): up is LB (left / previous), down is RB (right / next).
+        assert_eq!(shoulders(&[WHEEL_UP], true), LEFT_SHOULDER);
+        assert_eq!(shoulders(&[WHEEL_DOWN], true), RIGHT_SHOULDER);
+        // Weapon Wheel kept open on Q (LB held): both ways are RB, LB stays as held.
+        assert_eq!(shoulders(&[b'Q', WHEEL_UP], true), LEFT_SHOULDER | RIGHT_SHOULDER);
+        assert_eq!(shoulders(&[b'Q', WHEEL_DOWN], true), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Not outside the wheel.
+        assert_eq!(shoulders(&[WHEEL_UP], false), 0);
+    }
+
+    #[test]
+    fn menu_confirm_space_selects_in_menus_only() {
+        let b = parse(
+            "MenuConfirm = 1\nWheelConfirm = Space\nWheelNextTab = E\nA = Shift, Enter\nX = Space, X\nRB = C\nRT = Mouse1\n",
+        )
+        .unwrap();
+        assert!(b.native_actions.menu_confirm);
+        assert!(!parse("RT = Mouse1\n").unwrap().native_actions.menu_confirm);
+        let run = |key: u8, controls: GameplayControls| {
+            eval_pad(&b, |vk| vk == key, &[], Seat::None, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], controls)
+            .buttons & (A | X)
+        };
+        let menu = GameplayControls { menu_confirm: true, menu_tabs: true, ..Default::default() };
+        assert_eq!(run(b' ', menu), A, "Space selects in a menu");
+        assert_eq!(run(b'X', menu), X, "the X key keeps X");
+        assert_eq!(run(b' ', GameplayControls::default()), X, "Space is X in the world");
+        // Menus name RB by the next-tab key.
+        let rb = bound_keys_of(&b).into_iter().find(|(c, _)| *c == larp_core::pad::PadControl::RightShoulder).unwrap().1;
+        assert_eq!(rb, vec![b'E', b'C']);
+    }
+
+    #[test]
+    fn wheel_pressure_sets_and_holds_scripted_rt() {
+        assert!(parse("WheelPressure = 1\nRT = Mouse1\n").unwrap().native_actions.wheel_pressure);
+        let at = Instant::now();
+        let mut t = AnalogTriggers::default();
+        let step = |t: &mut AnalogTriggers, ms: u64, held: bool| {
+            t.step(at + Duration::from_millis(ms), TriggerMode::Scripted, [false, held], [None; 2]);
+        };
+        step(&mut t, 0, false);
+        // Without the wheel a released trigger still eases off.
+        step(&mut t, 50, true);
+        step(&mut t, 100, true);
+        let up = t.level[1];
+        assert!(up > 0.0);
+        step(&mut t, 150, false);
+        assert!(t.level[1] < up);
+        // Four notches up: 20% more, then it holds when nothing is pressed.
+        let before = t.level[1];
+        t.nudge(1, 4);
+        assert!((t.level[1] - (before + 0.2)).abs() < 1e-4);
+        let set = t.level[1];
+        step(&mut t, 250, false);
+        step(&mut t, 350, false);
+        assert_eq!(t.level[1], set);
+        // Down to zero and clamped there.
+        t.nudge(1, -40);
+        assert_eq!(t.level[1], 0.0);
+        // Outside a scripted minigame the wheel does nothing here.
+        let mut off = AnalogTriggers::default();
+        off.nudge(1, 4);
+        assert_eq!(off.level[1], 0.0);
+        // Leaving the minigame forgets the held level.
+        t.nudge(1, 6);
+        t.step(at + Duration::from_millis(400), TriggerMode::Off, [false; 2], [None; 2]);
+        assert_eq!((t.level[1], t.sticky[1]), (0.0, false));
+    }
+
+    #[test]
+    fn dpad_right_shows_the_arrow_in_menus_and_e_in_the_world() {
+        let b = parse("WheelNextTab = E\nHorn = E\nDpadRight = E, Right\nRT = Mouse1\n").unwrap();
+        let right = bound_keys_of(&b).into_iter().find(|(c, _)| *c == larp_core::pad::PadControl::Right).unwrap().1;
+        assert_eq!(right, vec![0x27, b'E'], "menus and the map name the arrow");
+        let world = dpad_right_shows_horn_key(&b, larp_game::prompts::KeyCapLayout::default());
+        assert_eq!(world.driving_label(1), Some(10), "the world borrows the horn's E");
+        // Without E on D-pad Right nothing moves.
+        let plain = parse("WheelNextTab = E\nHorn = E\nDpadRight = Right\nRT = Mouse1\n").unwrap();
+        let right = bound_keys_of(&plain).into_iter().find(|(c, _)| *c == larp_core::pad::PadControl::Right).unwrap().1;
+        assert_eq!(right, vec![0x27]);
+        assert_eq!(dpad_right_shows_horn_key(&plain, larp_game::prompts::KeyCapLayout::default()),
+            larp_game::prompts::KeyCapLayout::default());
+    }
+
+    #[test]
+    fn scripted_trigger_ramp_speeds_up_gym_reps() {
+        let b = parse("ScriptedTriggerRamp = 350\nRT = Mouse1\n").unwrap();
+        assert_eq!(b.native_actions.scripted_ramp_ms, 350);
+        assert_eq!(parse("RT = Mouse1\n").unwrap().native_actions.scripted_ramp_ms, 0);
+        let at = Instant::now();
+        let run = |ramp_ms: u16| {
+            let mut t = AnalogTriggers { ramp_ms, ..Default::default() };
+            let mut ms = 0;
+            t.step(at, TriggerMode::Scripted, [true, true], [None; 2]);
+            while t.level[1] < 1.0 && ms < 3000 {
+                ms += 50;
+                t.step(at + Duration::from_millis(ms), TriggerMode::Scripted, [true, true], [None; 2]);
+            }
+            let full = ms;
+            while t.level[1] > 0.0 && ms < 6000 {
+                ms += 50;
+                t.step(at + Duration::from_millis(ms), TriggerMode::Scripted, [false; 2], [None; 2]);
+            }
+            (full, ms - full)
+        };
+        let (up, down) = run(350);
+        assert!((350..=400).contains(&up) && (350..=400).contains(&down), "{up} {down}");
+        let (up, _) = run(0);
+        assert!(up >= 1250, "stock ramp {up}");
+    }
+
+    #[test]
+    fn menu_back_ctrl_is_b_in_menus_and_crouch_elsewhere() {
+        let b = parse("MenuBack = Ctrl\nLS = Ctrl\nB = R, Backspace\nRT = Mouse1\n").unwrap();
+        assert_eq!(b.native_actions.menu_back, 0x11);
+        assert_eq!(parse("RT = Mouse1\n").unwrap().native_actions.menu_back, 0);
+        let run = |controls: GameplayControls| {
+            eval_pad(&b, |vk| vk == 0x11, &[], Seat::None, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], controls)
+            .buttons & (B | LEFT_STICK)
+        };
+        let menu = GameplayControls { menu_back: true, ..Default::default() };
+        assert_eq!(run(menu), B, "Ctrl goes back in a menu");
+        assert_eq!(run(GameplayControls::default()), LEFT_STICK, "Ctrl still crouches");
+    }
+
+    #[test]
+    fn menu_back_shows_ctrl_on_b_in_menus() {
+        let b = parse("MenuBack = Ctrl\nLS = Ctrl\nB = R, Backspace\nRT = Mouse1\n").unwrap();
+        let caps = b_shows_menu_back_key(&b, larp_game::prompts::KeyCapLayout::default());
+        assert_eq!(caps.foot_label(5), Some(10), "B shows the crouch key's cap (Ctrl)");
+        let other = parse("MenuBack = Backspace\nLS = Ctrl\nB = R, Backspace\nRT = Mouse1\n").unwrap();
+        assert_eq!(b_shows_menu_back_key(&other, larp_game::prompts::KeyCapLayout::default()),
+            larp_game::prompts::KeyCapLayout::default());
+    }
+
+    #[test]
+    fn spam_key_space_is_a_in_scripted_minigames_and_shows_space() {
+        let b = parse("SpamKey = Space\nA = Shift, Enter\nX = Space, X\nRT = Mouse1\n").unwrap();
+        assert_eq!(b.native_actions.spam_key, 0x20);
+        let run = |key: u8, controls: GameplayControls| {
+            eval_pad(&b, |vk| vk == key, &[], Seat::None, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], controls)
+            .buttons & (A | X)
+        };
+        let gym = GameplayControls { spam: true, ..Default::default() };
+        assert_eq!(run(b' ', gym), A, "Space taps A in the gym");
+        assert_eq!(run(0x10, gym), A, "Shift still works");
+        assert_eq!(run(b' ', GameplayControls::default()), X, "Space jumps elsewhere");
+        let caps = a_shows_spam_key(&b, larp_game::prompts::KeyCapLayout::default());
+        assert_eq!(caps.foot_label(6), Some(7), "A shows X's cap (Space)");
+    }
+
+    #[test]
+    fn rb_shows_e_in_menus_and_c_in_the_world() {
+        let b = parse("WheelNextTab = E\nHorn = E\nRB = C\nRT = Mouse1, Mouse5\nHandbrake = Space\n").unwrap();
+        assert!(rb_cap_moved(&b));
+        let fire = driving_keys_of(&b).into_iter().find(|(c, _)| *c == larp_core::pad::PadControl::RightShoulder).unwrap().1;
+        assert_eq!(fire.first(), Some(&b'C'), "the fire cap names C first");
+        let world = rb_world_shows_own_key(&b, larp_game::prompts::KeyCapLayout::default());
+        assert_eq!(world.driving_label(11), Some(11), "RB borrows the fire cap (C)");
+        // A look already chosen for RB stays.
+        let wheel = rb_shows_next_tab_key(&b, larp_game::prompts::KeyCapLayout::default());
+        assert_eq!(rb_world_shows_own_key(&b, wheel), wheel);
+        // Without WheelNextTab nothing moves.
+        let plain = parse("RB = C\nRT = Mouse1\n").unwrap();
+        assert!(!rb_cap_moved(&plain));
+        assert_eq!(rb_world_shows_own_key(&plain, larp_game::prompts::KeyCapLayout::default()),
+            larp_game::prompts::KeyCapLayout::default());
+    }
+
+    #[test]
+    fn rb_shows_c_over_its_own_on_foot_look() {
+        let b = parse("WheelNextTab = E\nHorn = E\nRB = C\nRT = Mouse1, Mouse5\nHandbrake = Space\n").unwrap();
+        // The on-foot layout routes every source, RB to itself (its own look, now E).
+        let foot = larp_game::prompts::KeyCapLayout::foot(|source| match source {
+            6 => 10, 7 => 6, 10 => 5, 5 => 7,
+            other => other,
+        });
+        assert_eq!(foot.foot_label(11), Some(11));
+        let world = rb_world_shows_own_key(&b, foot);
+        assert_eq!(world.driving_label(11), Some(11), "RB shows the fire cap (C)");
+        assert_eq!(world.foot_label(6), Some(7), "the rest of the layout stays");
+    }
+
+    #[test]
+    fn lmb_punch_keeps_the_last_complete_layout_during_a_grab() {
+        let b = parse("LmbMelee = 1\nRT = Mouse1\nB = R\nX = Space\n").unwrap();
+        let standard = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 7)]);
+        // The grab's scan fell back to the stock layout this poll.
+        let grab = GameplayControls {
+            melee: true,
+            melee_bits: route_bits(standard, B),
+            ..Default::default()
+        };
+        let pad = eval_pad(&b, |_| false, &[], Seat::None, false, false, UiMode::None,
+            PadState::default(), 0, [0.0; 2], grab);
+        assert_eq!(pad.buttons & (B | X), X, "the punch lands on reload's button (X)");
+    }
+
+    #[test]
+    fn frame_warp_aim_parses() {
+        assert!(parse("FrameWarpAim = 1\nRT = Mouse1\n").unwrap().native_actions.frame_warp_aim);
+        assert!(!parse("RT = Mouse1\n").unwrap().native_actions.frame_warp_aim);
     }
 }

@@ -145,6 +145,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
     "LARP_VSYNC",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
@@ -637,6 +638,9 @@ impl Parts {
         part(&self.translation);
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
+        if postfx.dof_cap > 0 {
+            part(&[postfx.dof_cap]);
+        }
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);
@@ -819,11 +823,12 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("depth of field left out", |p| p.postfx.dof = true),
+            ("depth of field softened", |p| p.postfx.dof_cap = 6),
             ("vignette left out", |p| p.postfx.vignette = true),
             ("dark edges left out", |p| p.postfx.gradient = true),
             ("heat haze left out", |p| p.postfx.heat_haze = true),
@@ -857,7 +862,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -882,7 +887,7 @@ mod tests {
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",
-            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY",
+            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX",
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",

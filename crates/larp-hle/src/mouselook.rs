@@ -202,6 +202,7 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
         return;
     }
+    MAP_ONLY.store(aim.map_only, Ordering::Release);
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
 }
@@ -238,6 +239,9 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
             // SAFETY: as this function.
             if menus {
                 unsafe { install_menus(base) };
+            } else {
+                // SAFETY: as this function.
+                unsafe { install_map_watch(base) };
             }
         }
         Err(e) => {
@@ -1068,8 +1072,15 @@ pub fn ui_mode() -> UiMode {
     if map_active() {
         return UiMode::Map;
     }
+    // `MenuMouse = map`: the other menus keep the pad's way (no cursor).
+    if MAP_ONLY.load(Ordering::Relaxed) {
+        return UiMode::None;
+    }
     if menu_or_paused().is_some() { UiMode::Menu } else { UiMode::None }
 }
+
+/// `MenuMouse = map`: the menus' mouse hooks are in, for the map alone.
+static MAP_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// The wheel zooms the map about the cursor (else the triggers zoom it).
 pub fn map_zoom_hooked() -> bool {
@@ -1725,6 +1736,34 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
 ///
 /// # Safety
 /// As [`install`].
+/// With `MenuMouse = 0`: only the map's open / closed hooks, which record the
+/// live map handler and nothing else, so [`map_active`] works (e.g. for
+/// `MapSwapAX`) while the menus and the map keep the pad's way (no cursor).
+///
+/// # Safety
+/// As [`install`]: the image of [`BUILD`] before the title runs.
+unsafe fn install_map_watch(base: usize) {
+    let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
+    // SAFETY (each hook): the caller's promise; each entry's prologue is compared first.
+    match unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
+        Ok(()) => {
+            let bind = unsafe { callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered) };
+            let unbind = if same(MAP_UNBIND_INPUT, &MAP_UNBIND_CHECK) {
+                unsafe { callhook::hook_entry(base + MAP_UNBIND_INPUT, &MAP_UNBIND_PROLOGUE, map_unbound) }
+            } else {
+                Ok(())
+            };
+            let dtor = unsafe { callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbound) };
+            if let Err(e) = bind.and(unbind).and(dtor) {
+                tracing::warn!("map watch: a map hook is not in ({e}); the map may read as open a moment longer");
+            }
+            MAP_HOOKED.store(true, Ordering::Release);
+            tracing::info!("map watch: the map's open state is followed (menus keep the pad's way)");
+        }
+        Err(e) => tracing::warn!("map watch: no map (its update is not the code expected: {e})"),
+    }
+}
+
 unsafe fn install_menus(base: usize) {
     MENUS_ON.store(true, Ordering::Release);
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;

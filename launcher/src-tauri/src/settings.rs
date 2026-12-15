@@ -289,13 +289,17 @@ mod tests {
     }
 
     #[test]
-    fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {
-        let text = "[picture]\nframe_warp = on ; local experiment\n";
-        assert!(definitions().iter().all(|d| d.key != "frame_warp"));
-        assert!(!parse(text).contains_key("frame_warp"));
-        let changes = Values::from([("reflex".into(), "on".into())]);
-        assert!(rewrite(text, &changes).unwrap().contains("frame_warp = on ; local experiment"));
-        assert!(rewrite(text, &Values::from([("frame_warp".into(), "on".into())])).is_err());
+    fn local_options_are_offered_by_the_launcher() {
+        // Local build: Frame Warp, the softened depth of field and the 88% scale are rows of their own.
+        let text = "[picture]\nframe_warp = aim+fg\ndepth_of_field = suave\nupscaler_mode = extra quality\n";
+        assert!(definitions().iter().any(|d| d.key == "frame_warp"));
+        let parsed = parse(text);
+        assert_eq!(parsed["frame_warp"], "aim+fg");
+        assert_eq!(parsed["depth_of_field"], "suave");
+        assert_eq!(parsed["upscaler_mode"], "extra quality");
+        let changes = Values::from([("depth_of_field".into(), "media".into()), ("upscaler_mode".into(), "extra quality".into())]);
+        let out = rewrite(text, &changes).unwrap();
+        assert!(out.contains("depth_of_field = media") && out.contains("frame_warp = aim+fg"));
     }
 
     #[test]

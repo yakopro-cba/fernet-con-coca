@@ -107,6 +107,9 @@ const LEFT_TRIGGER: u32 = 0x3009;
 const RIGHT_TRIGGER: u32 = 0x300c;
 const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
+/// The right-trigger control a door lock (and other object interactions) turns on:
+/// its LMB ring wants trigger taps, never `LmbMelee` punches (B is its exit).
+const HASH_INTERACT_RT: u32 = 0x07b8_beaf;
 
 /// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
@@ -291,7 +294,12 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+/// `WeaponHandgun` / `WeaponShotgun` / `WeaponRifle` / `WeaponThrown`.
+const SLOT_WEAPON_HANDGUN: usize = 9;
+const SLOT_WEAPON_SHOTGUN: usize = 10;
+const SLOT_WEAPON_RIFLE: usize = 11;
+const SLOT_WEAPON_THROWN: usize = 12;
+const SLOT_COUNT: usize = 13;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
 const PATCH_TARGETS: [(u32, usize, &str); 9] = [
@@ -311,9 +319,22 @@ const EXTRA_VEHICLE_AIM_HASH: u32 = HASH_VEH_BOAT_AIM;
 
 /// PC-only controls with no console mapping: created via `MAPPING_CTOR` and kept
 /// active alongside `INPUT_JUMP`.
-const CREATED_TARGETS: [(u32, usize, &str); 2] = [
+///
+/// The weapon-category names are GTA V's PC controls (and likely alternates);
+/// a name this build does not have is skipped and reported once in the log.
+const CREATED_TARGETS: [(u32, usize, &str); 12] = [
     (HASH_NEXT_WEAPON, SLOT_WHEEL_NEXT_FOOT, "INPUT_NEXT_WEAPON"),
     (HASH_PREV_WEAPON, SLOT_WHEEL_PREV_FOOT, "INPUT_PREV_WEAPON"),
+    (joaat("INPUT_SELECT_WEAPON_HANDGUN"), SLOT_WEAPON_HANDGUN, "INPUT_SELECT_WEAPON_HANDGUN"),
+    (joaat("INPUT_SELECT_WEAPON_PISTOL"), SLOT_WEAPON_HANDGUN, "INPUT_SELECT_WEAPON_PISTOL"),
+    (joaat("INPUT_SELECT_WEAPON_SHOTGUN"), SLOT_WEAPON_SHOTGUN, "INPUT_SELECT_WEAPON_SHOTGUN"),
+    (joaat("INPUT_SELECT_WEAPON_AUTO_RIFLE"), SLOT_WEAPON_RIFLE, "INPUT_SELECT_WEAPON_AUTO_RIFLE"),
+    (joaat("INPUT_SELECT_WEAPON_RIFLE"), SLOT_WEAPON_RIFLE, "INPUT_SELECT_WEAPON_RIFLE"),
+    (joaat("INPUT_SELECT_WEAPON_ASSAULT_RIFLE"), SLOT_WEAPON_RIFLE, "INPUT_SELECT_WEAPON_ASSAULT_RIFLE"),
+    (joaat("INPUT_SELECT_WEAPON_SPECIAL"), SLOT_WEAPON_THROWN, "INPUT_SELECT_WEAPON_SPECIAL"),
+    (joaat("INPUT_SELECT_WEAPON_THROWN"), SLOT_WEAPON_THROWN, "INPUT_SELECT_WEAPON_THROWN"),
+    (joaat("INPUT_SELECT_WEAPON_GRENADE"), SLOT_WEAPON_THROWN, "INPUT_SELECT_WEAPON_GRENADE"),
+    (joaat("INPUT_SELECT_WEAPON_THROWABLE"), SLOT_WEAPON_THROWN, "INPUT_SELECT_WEAPON_THROWABLE"),
 ];
 
 /// Rockstar Jenkins one-at-a-time hash (ASCII-lowercased).
@@ -498,6 +519,9 @@ pub(crate) fn clear_wheel() {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static SCRIPT_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// `MinigameScan::script_rt` on foot: a scripted RT hold prompt is up.
+static SCRIPT_RT: AtomicBool = AtomicBool::new(false);
+static RT_HASHES: AtomicU64 = AtomicU64::new(0);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
@@ -523,6 +547,8 @@ struct EngineState {
     controls_ptr: u64,
     layout_seat: Option<Seat>,
     logged_layouts: [Option<PadLayout>; 3],
+    /// The last settled layout per seat slot, for `settle_layout`.
+    settled_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
@@ -583,6 +609,12 @@ pub(crate) fn minigame_triggers_active() -> bool {
     SCRIPT_TRIGGERS.load(Ordering::Acquire)
 }
 
+/// A scripted RT hold prompt alone (hand saw, cutting a lock): the left click
+/// must reach RT whole there, never as `LmbMelee` punches (B is the prompt's exit).
+pub(crate) fn script_rt_prompt_active() -> bool {
+    SCRIPT_RT.load(Ordering::Acquire)
+}
+
 /// One coherent snapshot for the polling thread. Each nibble stores the
 /// difference (XOR) from the binding's source, so zero is identity. Sources
 /// 14 and 15 (View and Menu) are never remapped. Tag the high byte to avoid
@@ -621,6 +653,51 @@ impl PadLayout {
         }
         result
     }
+}
+
+/// Keeps a remapped action where it was while a context hides it.
+///
+/// 1. An action with no active pad mapping in this context (`found` bit clear)
+///    reads as its own button only for want of one: it keeps the previous
+///    layout's button, unless an action found now holds that button. While a
+///    pedestrian is grabbed the title drops reload (pad X in an alternate
+///    preset), and LmbMelee's punch, sent as reload's source, must still reach X.
+/// 2. When a context gives two actions one pad button and so leaves another
+///    with no key (near a pedestrian: X, "antagonize"), an action that went to
+///    that free button in the previous layout goes back there, so its key keeps
+///    reaching it and the prompt names that key.
+fn settle_layout(read: PadLayout, found: u16, previous: Option<PadLayout>) -> PadLayout {
+    let Some(previous) = previous else {
+        return read;
+    };
+    let mut out = read;
+    let mut found_claims = [false; 16];
+    for from in 0..14u8 {
+        if found & (1 << from) != 0 {
+            found_claims[usize::from(read.source(from))] = true;
+        }
+    }
+    for from in 0..14u8 {
+        let before = previous.source(from);
+        if found & (1 << from) == 0 && before != from && !found_claims[usize::from(before)] {
+            out.set(from, before);
+        }
+    }
+    let mut claims = [0u8; 16];
+    for from in 0..14u8 {
+        claims[usize::from(out.source(from))] += 1;
+    }
+    let read = out;
+    for from in 0..14u8 {
+        let to = usize::from(read.source(from));
+        let before = previous.source(from);
+        if claims[to] > 1 && usize::from(before) != to && claims[usize::from(before)] == 0 {
+            out.set(from, before);
+            claims[to] -= 1;
+            claims[usize::from(before)] += 1;
+        }
+    }
+    out
 }
 
 pub(crate) fn pad_layout(seat: Seat) -> PadLayout {
@@ -728,6 +805,19 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             if SCRIPT_TRIGGERS.swap(triggers, Ordering::Release) != triggers {
                 tracing::info!(active = triggers, "native actions: trigger minigame context switched");
             }
+            let script_rt = on_foot && ((scan.script_rt && !scan.trigger_pair) || scan.interact_rt);
+            if SCRIPT_RT.swap(script_rt, Ordering::Release) != script_rt {
+                tracing::info!(active = script_rt, "native actions: scripted RT prompt switched (LmbMelee pauses)");
+            }
+            let [h0, h1, h2, h3] = scan.rt_hashes;
+            let print = (u64::from(h0) << 32 | u64::from(h1)) ^ (u64::from(h2) << 16) ^ u64::from(h3).rotate_left(48);
+            if on_foot && RT_HASHES.swap(print, Ordering::Relaxed) != print {
+                tracing::info!(
+                    rt = format_args!("{h0:#010x} {h1:#010x} {h2:#010x} {h3:#010x}"),
+                    script_rt = scan.script_rt,
+                    "native actions: active right-trigger controls changed"
+                );
+            }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
@@ -752,14 +842,16 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 if let Some((count, cptr)) = controls_header(base as u64) {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
                     if let Some(seat) = layout_seat {
-                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
-                        let packed = PadLayout::tag(seat) | layout.0;
-                        LAYOUT.store(packed, Ordering::Release);
                         let slot = match seat {
                             Seat::Driver => 1,
                             Seat::BoatDriver => 2,
                             _ => 0,
                         };
+                        let (read, found) = read_layout(base as u64, count, cptr, &st, &candidates);
+                        let layout = settle_layout(read, found, st.settled_layouts[slot]);
+                        st.settled_layouts[slot] = Some(layout);
+                        let packed = PadLayout::tag(seat) | layout.0;
+                        LAYOUT.store(packed, Ordering::Release);
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
                             tracing::info!(
@@ -989,10 +1081,22 @@ impl LayoutMasks {
         }
         layout
     }
+
+    /// A bit per action source that has any active pad mapping in this context.
+    /// The others resolve to their own button only because nothing was found.
+    fn found(&self) -> u16 {
+        self.common
+            .iter()
+            .zip(&self.specific)
+            .enumerate()
+            .filter(|(_, (common, specific))| **common != 0 || **specific != 0)
+            .fold(0, |bits, (from, _)| bits | 1 << from)
+    }
 }
 
 /// Read only. The game's save and physical controller mappings stay intact.
-unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> PadLayout {
+/// Also returns `LayoutMasks::found`.
+unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> (PadLayout, u16) {
     let mut masks = LayoutMasks::default();
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
@@ -1002,16 +1106,23 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
             masks.include(target, mask);
         }
     }
-    masks.resolve(st.layout_seat)
+    (masks.resolve(st.layout_seat), masks.found())
 }
 
 struct MinigameScan {
     stick: (StickContext, Option<u16>),
     trigger_pair: bool,
+    /// `INPUT_SCRIPT_RT` alone is active: a scripted hold prompt (the hand saw,
+    /// cutting a lock) that takes RT digitally, not a paired-trigger drill.
+    script_rt: bool,
+    /// `HASH_INTERACT_RT` is active (lock picking and similar object prompts).
+    interact_rt: bool,
+    /// Hashes of the active right-trigger controls (up to four), for the log.
+    rt_hashes: [u32; 4],
 }
 
 impl MinigameScan {
-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false };
+    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, script_rt: false, interact_rt: false, rt_hashes: [0; 4] };
 }
 
 /// Return the active right-stick context, control index and scripted trigger pair. A known
@@ -1064,6 +1175,8 @@ unsafe fn scan_minigame_active_in_map(
     }
     let mut script_lt = false;
     let mut script_rt = false;
+    let mut rt_hashes = [0u32; 4];
+    let mut interact_rt = false;
     let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
@@ -1108,6 +1221,12 @@ unsafe fn scan_minigame_active_in_map(
                             let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
+                            interact_rt |= key == RIGHT_TRIGGER && hash == HASH_INTERACT_RT;
+                            if key == RIGHT_TRIGGER && !rt_hashes.contains(&hash)
+                                && let Some(slot) = rt_hashes.iter_mut().find(|h| **h == 0)
+                            {
+                                *slot = hash;
+                            }
                             if !scan_sticks && script_lt && script_rt {
                                 break 'groups;
                             }
@@ -1144,7 +1263,7 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt }
+    MinigameScan { stick, trigger_pair: script_lt && script_rt, script_rt, interact_rt, rt_hashes }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
@@ -1570,11 +1689,19 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                     continue;
                 }
                 let Some(ctl) = (0..count).find(|&i| unsafe { control_hash(cptr, i) } == hash) else {
+                    if !st.logged_hashes.contains(&hash) {
+                        st.logged_hashes.push(hash);
+                        tracing::info!(action = label, "native actions: control not in this build, its key does nothing");
+                    }
                     continue;
                 };
                 // Only create when the console build left the control without mappings.
                 let existing = unsafe { ((cptr + (ctl * CONTROL_SIZE) as u64 + 4) as *const u32).read_unaligned() };
                 if existing != 0 {
+                    if !st.logged_hashes.contains(&hash) {
+                        st.logged_hashes.push(hash);
+                        tracing::info!(action = label, existing, "native actions: control already has console mappings, not created");
+                    }
                     continue;
                 }
                 let src = button_src(slot);
@@ -1776,16 +1903,24 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         } else {
             vk_down(cfg.vehicle_aim)
         };
+    // `WheelTabs`: in the Weapon Wheel the pad layer turns a notch into RB (next
+    // tab), so the quick-select item step stays off there.
+    let hud_wheel = radial && !cfg.wheel_tabs;
+    let weapon = |i: usize| in_world && !radial && !unlocked && vk_down(cfg.weapon_keys[i]);
     let desired: [bool; SLOT_COUNT] = [
-        wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
-        wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
-        wheel_dir == Some(WheelDir::Down) && radial,  // SLOT_WHEEL_NEXT_HUD
-        wheel_dir == Some(WheelDir::Up) && radial,    // SLOT_WHEEL_PREV_HUD
-        in_world && vk_down(cfg.headlights),          // SLOT_HEADLIGHTS
-        in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
-        in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
-        in_world && vk_down(cfg.dive),                // SLOT_DIVE
-        vehicle_aim,                                 // SLOT_VEHICLE_AIM
+        wheel_dir == Some(WheelDir::Down) && !radial,   // SLOT_WHEEL_NEXT_FOOT
+        wheel_dir == Some(WheelDir::Up) && !radial,     // SLOT_WHEEL_PREV_FOOT
+        wheel_dir == Some(WheelDir::Down) && hud_wheel, // SLOT_WHEEL_NEXT_HUD
+        wheel_dir == Some(WheelDir::Up) && hud_wheel,   // SLOT_WHEEL_PREV_HUD
+        in_world && vk_down(cfg.headlights),            // SLOT_HEADLIGHTS
+        in_world && vk_down(cfg.quick_throw),           // SLOT_QUICK_THROW
+        in_world && vk_down(cfg.switch_shoulder),       // SLOT_SWITCH_SHOULDER
+        in_world && vk_down(cfg.dive),                  // SLOT_DIVE
+        vehicle_aim,                                    // SLOT_VEHICLE_AIM
+        weapon(0),                                      // SLOT_WEAPON_HANDGUN
+        weapon(1),                                      // SLOT_WEAPON_SHOTGUN
+        weapon(2),                                      // SLOT_WEAPON_RIFLE
+        weapon(3),                                      // SLOT_WEAPON_THROWN
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -1817,6 +1952,40 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_layout_gives_a_shared_button_back_to_the_free_one() {
+        // The log of an alternate on-foot preset: sprint A->L3, jump X->A, crouch L3->B,
+        // reload B->X; near a pedestrian reload reads as B too, so X has no key.
+        let full = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 7)]);
+        let shared = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 5)]);
+        const ALL: u16 = 0x3fff;
+        let settled = settle_layout(shared, ALL, Some(full));
+        assert_eq!(settled, full);
+        // With nothing before, or no free button, the reading stands.
+        assert_eq!(settle_layout(shared, ALL, None), shared);
+        assert_eq!(settle_layout(full, ALL, Some(shared)), full);
+        // A legitimately different layout without a shared button is kept as read.
+        let other = PadLayout::with_routes(&[(6, 7), (7, 6)]);
+        assert_eq!(settle_layout(other, ALL, Some(full)), other);
+    }
+
+    #[test]
+    fn settle_layout_keeps_hidden_actions_where_they_were() {
+        // The log while grabbing a pedestrian: sprint and jump are found, crouch and
+        // reload have no active mapping and read as their own buttons (L3, B).
+        let full = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 7)]);
+        let grab = PadLayout::with_routes(&[(6, 10), (7, 6)]);
+        let found = (1 << 6) | (1 << 7);
+        // Reload (LmbMelee's punch) keeps reaching X, crouch keeps B.
+        assert_eq!(settle_layout(grab, found, Some(full)), full);
+        // A hidden action does not take a button a found action holds now.
+        let moved = PadLayout::with_routes(&[(6, 10), (7, 6), (13, 7)]);
+        let found_rs = found | (1 << 13);
+        let settled = settle_layout(moved, found_rs, Some(full));
+        assert_eq!((settled.source(5), settled.source(13)), (5, 7));
+        assert_eq!(settled.source(10), 5);
+    }
 
     #[test]
     fn layout_scan_uses_active_single_pad_inputs_and_prefers_the_original_button() {
@@ -1898,7 +2067,7 @@ mod tests {
         }
         let scan = |controls: &[[u8; CONTROL_SIZE]; 4], mappings: &[[u64; 9]; 4]| {
             let candidates = mappings.each_ref().map(|mapping| mapping.as_ptr() as u64);
-            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }
+            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }.0
         };
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         assert_eq!(scan(&controls, &mappings), standard, "active chord");
@@ -2264,6 +2433,10 @@ mod tests {
         assert_eq!(both.stick, (StickContext::Minigame, Some(0)));
         assert!(both.trigger_pair);
         assert!(!scan(false, true, HASH_SCRIPT_RT).trigger_pair);
+        // The hand saw: scripted RT alone, reported (and its hash listed) for LmbMelee.
+        let saw = scan(false, true, HASH_SCRIPT_RT);
+        assert!(saw.script_rt && saw.rt_hashes.contains(&HASH_SCRIPT_RT));
+        assert!(!scan(true, true, HASH_SCRIPT_LT).script_rt);
         assert!(!scan(true, false, HASH_SCRIPT_RT).trigger_pair);
         assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
     }

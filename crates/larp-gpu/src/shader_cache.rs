@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use larp_pipeline::{Cache, CacheKey};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
@@ -459,6 +459,25 @@ pub fn ask_depth_of_field(kept: bool) {
     ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
 }
 
+/// The depth of field's blur, widest, in pixels (`depth_of_field` suave / media): 0 = the
+/// title's own (23). Read with [`ask_depth_of_field`] at the first translation.
+static DOF_CAP: AtomicU8 = AtomicU8::new(0);
+
+/// The `F10` `depth_of_field` row as a level: 0 = off, 1 = the title's blur, between = the
+/// title's blur narrowed to that share of its 23-pixel widest circle of confusion.
+pub fn ask_depth_of_field_level(level: f64) {
+    let cap = dof_cap_of(level);
+    DOF_CAP.store(cap, Ordering::Relaxed);
+    ask_depth_of_field(level > 0.0);
+}
+
+fn dof_cap_of(level: f64) -> u8 {
+    if !(level > 0.0 && level < 1.0) {
+        return 0;
+    }
+    (23.0 * level).round().clamp(1.0, 22.0) as u8
+}
+
 /// Keeps the vignette of the title's final composite (`kept`) or leaves it out (the `F10`
 /// `vignette` row, `LARP_VIGNETTE`); as [`ask_depth_of_field`].
 pub fn ask_vignette(kept: bool) {
@@ -499,6 +518,7 @@ fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: 
         gradient: !dark_edges,
         dof: !depth_of_field,
         heat_haze: !heat_haze,
+        dof_cap: 0,
     }
 }
 
@@ -509,12 +529,22 @@ fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: 
 /// keys of their own ([`postfx_key`]).
 pub(crate) fn postfx_asked() -> Strips {
     *ASKED.get_or_init(|| {
-        let asked = strips_of(
+        let mut asked = strips_of(
             KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
             KEEP_VIGNETTE.load(Ordering::Relaxed),
             KEEP_DARK_EDGES.load(Ordering::Relaxed),
             KEEP_HEAT_HAZE.load(Ordering::Relaxed),
         );
+        if !asked.dof {
+            asked.dof_cap = DOF_CAP.load(Ordering::Relaxed);
+        }
+        if asked.dof_cap > 0 {
+            tracing::info!(
+                widest_px = asked.dof_cap,
+                "depth of field softened (F10 depth_of_field suave / media): its blur is the \
+                 title's up to this many pixels (the title's own: 23)"
+            );
+        }
         if asked.any() {
             tracing::info!(
                 depth_of_field = !asked.dof,
@@ -558,6 +588,10 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
         u8::from(strips.dof),
         u8::from(strips.heat_haze),
     ]);
+    if strips.dof_cap > 0 {
+        hasher.update(b"dof cap");
+        hasher.update(&[strips.dof_cap]);
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -1327,7 +1361,9 @@ mod tests {
             postfx_key([7; 32], Strips { dof: true, ..none }),
             postfx_key([7; 32], Strips { heat_haze: true, ..none }),
             postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true, dof_cap: 0 }),
+            postfx_key([7; 32], Strips { dof_cap: 6, ..none }),
+            postfx_key([7; 32], Strips { dof_cap: 11, ..none }),
         ];
         for (n, key) in keys.iter().enumerate() {
             assert_ne!(*key, [7; 32]);
@@ -1349,7 +1385,7 @@ mod tests {
         assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
         assert_eq!(
             strips_of(false, false, false, false),
-            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true, dof_cap: 0 }
         );
     }
 

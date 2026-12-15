@@ -348,6 +348,16 @@ impl KeyCapLayout {
         (self.0 >> (source * 4)) as usize & 15
     }
 
+    /// This layout with `button`'s cap taken from `other`: lets one screen mix
+    /// an on-foot look with a driving one (e.g. the wheel's RB showing the horn's key).
+    pub fn with_button_from(self, other: Self, button: u8) -> Self {
+        if button >= 16 {
+            return self;
+        }
+        let shift = button * 4;
+        Self((self.0 & !(15 << shift)) | (other.0 & (15 << shift)))
+    }
+
     fn marker(self, source: u8) -> usize {
         let code = self.code(source);
         if code != 0 {

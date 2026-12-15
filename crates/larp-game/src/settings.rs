@@ -86,6 +86,8 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
+    RainFix,
 }
 
 impl Target {
@@ -112,6 +114,7 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::RainFix => Some("launcher"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -140,7 +143,8 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::RainFix => false,
         }
     }
 }
@@ -291,7 +295,8 @@ pub struct Setting {
 impl Setting {
     /// Parsed and preserved in settings.ini, never listed by either settings UI.
     pub const fn ini_only(&self) -> bool {
-        matches!(self.target, Target::FrameWarp)
+        // Frame Warp is listed in F10 (with its aim / frame-generation modes).
+        false
     }
 
 
@@ -324,6 +329,8 @@ macro_rules! degrees {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Depth of field: off, the title's blur narrowed (suave, media) or the title's own (on).
+const DEPTH_OF_FIELD: &[Choice] = &[c("off", 0.0), c("suave", 0.25), c("media", 0.5), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -468,6 +475,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
+            c("extra quality", 0.88),
             c("ultra quality", 0.77),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
@@ -572,11 +580,11 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        label: "Reflex 2 Frame Warp",
+        about: "NVIDIA Reflex 2 Frame Warp (needs nvngx_latewarp.dll in dlss\\). aim: only while aiming. +fg: also with frame generation (experimental). Applies on the next start.",
         target: Target::FrameWarp,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
+        choices: &[c("off", 0.0), c("on", 1.0), c("aim", 2.0), c("on+fg", 3.0), c("aim+fg", 4.0)],
+        when: When::Start("the warp backend is chosen once, at start"),
         env: None,
     },
     Setting {
@@ -593,9 +601,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
-        about: "Experimental. Off: no depth-of-field blur, everything stays in focus.",
+        about: "Experimental. Off: everything stays in focus. Suave / media: the title's blur, narrowed (a quarter / half of its widest).",
         target: Target::ScreenEffect(ScreenEffect::DepthOfField),
-        choices: SWITCH,
+        choices: DEPTH_OF_FIELD,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_DEPTH_OF_FIELD"),
     },
@@ -793,6 +801,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain Fix override (F10)",
+        about: "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -959,6 +977,19 @@ mod tests {
     }
 
     #[test]
+    fn rain_fix_is_a_live_override_with_an_editable_default() {
+        let def = SETTINGS.iter().find(|s| s.key == "rain_fix").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::RainFix);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.env, None, "the launcher must not lock the F10 switch");
+        assert_eq!(def.target.layer_default(), Some("launcher"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
     fn panel_scale_is_a_live_picture_setting() {
         let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
         assert_eq!(def.page, Page::Picture);
@@ -992,7 +1023,8 @@ mod tests {
             let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(matches!(s.target, Target::ScreenEffect(_)), "{key}");
             assert_eq!(s.page, Page::Picture, "{key}");
-            assert_eq!(s.choices, SWITCH, "{key}");
+            let choices = if key == "depth_of_field" { DEPTH_OF_FIELD } else { SWITCH };
+            assert_eq!(s.choices, choices, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
             assert!(!s.at_launch(), "{key}");

@@ -60,7 +60,6 @@ import {
   app,
   applyTokenColorChange,
   changeLanguage,
-  checkForUpdates,
   drawPaletteDrawer,
   drawUpdateUi,
   getTopbarSubtitle,
@@ -522,9 +521,8 @@ async function main(): Promise<void> {
     void refreshRuntimes(false)
   }
   drawUpdateUi()
-  if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
-    void checkForUpdates(false)
-  }, 1200)
+  // Local build: no update check at start (each one spends GitHub API calls and invites an
+  // accidental update over the patched vodka.exe). Settings > Check for updates still asks.
 
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()

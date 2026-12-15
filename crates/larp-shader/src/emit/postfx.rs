@@ -32,6 +32,10 @@ pub struct Strips {
     pub gradient: bool,
     pub dof: bool,
     pub heat_haze: bool,
+    /// Depth of field kept but softened: the circle of confusion clamped to this many pixels
+    /// instead of the title's 23 (`depth_of_field` suave / media); 0 = as the title has it.
+    /// Ignored when `dof` leaves it out altogether.
+    pub dof_cap: u8,
 }
 
 impl Strips {
@@ -48,6 +52,7 @@ thread_local! {
             gradient: false,
             dof: false,
             heat_haze: false,
+            dof_cap: 0,
         })
     };
 }
@@ -326,6 +331,21 @@ fn gradient_muls(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
 /// `PS_CopyColorAndCoC`, `PS_DownsampleColorAndCoC`, the tile
 /// classifications, the `DOFAware` temporal resolves and some composites.
 fn dof_clamps(native: &NativeProgram) -> Vec<(usize, u32)> {
+    dof_patches(native, 0)
+}
+
+/// Depth of field softened (`depth_of_field` suave / media, [`Strips::dof_cap`]): the same
+/// clamps as [`dof_clamps`] keep their instruction, but the 23-pixel bounds become `cap`
+/// pixels (the literal after `v_med3_f32`, and `-cap` in the `s_mov_b32` of its low bound):
+/// the blur is the title's up to `cap` pixels and no wider. `cap` 0 is [`dof_clamps`].
+fn dof_soft(native: &NativeProgram, cap: u8) -> Vec<(usize, u32)> {
+    if cap == 0 || cap >= 23 {
+        return Vec::new();
+    }
+    dof_patches(native, cap)
+}
+
+fn dof_patches(native: &NativeProgram, cap: u8) -> Vec<(usize, u32)> {
     const MAX: u32 = 0x41b8_0000; // 23.0
     const MIN: u32 = 0xc1b8_0000; // -23.0
     const LITERAL: u32 = 0xff;
@@ -337,18 +357,30 @@ fn dof_clamps(native: &NativeProgram) -> Vec<(usize, u32)> {
     let Ok(insns) = gfx10::decode(&native.code) else {
         return Vec::new();
     };
-    let mut lows: Vec<u32> = Vec::new();
+    // (each `s_mov_b32 s<d>, -23.0`: its register and where its literal is)
+    let mut lows: Vec<(u32, usize)> = Vec::new();
     let mut out = Vec::new();
     for i in &insns {
         match *i.words.as_slice() {
             // s_mov_b32 s<d>, -23.0
-            [w, MIN] if w & 0xff80_ffff == 0xbe80_03ff => lows.push((w >> 16) & 0x7f),
+            [w, MIN] if w & 0xff80_ffff == 0xbe80_03ff => lows.push(((w >> 16) & 0x7f, i.offset + 4)),
             // v_med3_f32, no abs, clamp or output modifiers
             [w0, w1, MAX] if w0 >> 8 == 0x00d5_5700 && w1 >> 27 == 0 => {
                 let (low, high) = ((w1 >> 9) & 0x1ff, (w1 >> 18) & 0x1ff);
-                if high == LITERAL && (low == ZERO || lows.contains(&low)) {
-                    let mov = 0x7e00_0200 | ((w0 & 0xff) << 17) | ZERO;
-                    out.extend([(i.offset, mov), (i.offset + 4, NOP), (i.offset + 8, NOP)]);
+                let low_mov = lows.iter().rev().find(|(reg, _)| *reg == low).map(|&(_, at)| at);
+                if high == LITERAL && (low == ZERO || low_mov.is_some()) {
+                    if cap == 0 {
+                        let mov = 0x7e00_0200 | ((w0 & 0xff) << 17) | ZERO;
+                        out.extend([(i.offset, mov), (i.offset + 4, NOP), (i.offset + 8, NOP)]);
+                    } else {
+                        let cap = f32::from(cap);
+                        out.push((i.offset + 8, cap.to_bits()));
+                        if let Some(at) = low_mov
+                            && !out.iter().any(|&(o, _)| o == at)
+                        {
+                            out.push((at, (-cap).to_bits()));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -498,6 +530,8 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     }
     if strips.dof {
         out.extend(dof_clamps(native));
+    } else if strips.dof_cap > 0 {
+        out.extend(dof_soft(native, strips.dof_cap));
     }
     if strips.heat_haze {
         out.extend(heat_haze_patch(native));
@@ -532,7 +566,7 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
         b"TileDownsample",
         b"Downsample8x8",
     ];
-    let dof = asked.dof
+    let dof = (asked.dof || asked.dof_cap > 0)
         && container.len() <= 16_384
         && DOF
             .iter()
@@ -562,8 +596,13 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
                 composite && find_postfx_gradient_muls(p).is_some()
                     || grid && find_grid_gradient_muls(p).is_some()
             }),
-        dof: dof && has(&|p| !dof_clamps(p).is_empty()),
+        dof: asked.dof && dof && has(&|p| !dof_clamps(p).is_empty()),
         heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
+        dof_cap: if !asked.dof && dof && has(&|p| !dof_soft(p, asked.dof_cap).is_empty()) {
+            asked.dof_cap
+        } else {
+            0
+        },
     }
 }
 
@@ -581,30 +620,35 @@ mod tests {
         gradient: false,
         dof: false,
         heat_haze: false,
+        dof_cap: 0,
     };
     const GRADIENT: Strips = Strips {
         vignette: false,
         gradient: true,
         dof: false,
         heat_haze: false,
+        dof_cap: 0,
     };
     const DOF: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: true,
         heat_haze: false,
+        dof_cap: 0,
     };
     const HEAT_HAZE: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: false,
         heat_haze: true,
+        dof_cap: 0,
     };
     const ALL: Strips = Strips {
         vignette: true,
         gradient: true,
         dof: true,
         heat_haze: true,
+        dof_cap: 0,
     };
 
     /// `s_mov_b32 s8, -23.0` ; `v_med3_f32 v1, v2, s8, 23.0` ;
@@ -639,6 +683,24 @@ mod tests {
         assert!(patches(&p, VIGNETTE).is_empty());
         with_postfx_strips(DOF, || apply(&mut p));
         assert_eq!(names(&p, &[found[0], found[3]]), ["v_mov_b32"; 2]);
+    }
+
+    #[test]
+    fn a_soft_depth_of_field_narrows_the_clamps() {
+        let soft = Strips { dof_cap: 6, ..Strips::default() };
+        let mut p = clamps();
+        let found = patches(&p, soft);
+        assert_eq!(
+            found,
+            [(16, 6.0f32.to_bits()), (4, (-6.0f32).to_bits()), (28, 6.0f32.to_bits())]
+        );
+        // left out altogether wins over softened
+        assert_eq!(patches(&p, Strips { dof: true, ..soft }), patches(&p, DOF));
+        // 23 pixels or more is the title's own blur
+        assert!(patches(&p, Strips { dof_cap: 23, ..Strips::default() }).is_empty());
+        with_postfx_strips(soft, || apply(&mut p));
+        assert_eq!(names(&p, &[(8, 0), (20, 0)]), ["v_med3_f32"; 2]);
+        assert!(patches(&p, soft).is_empty(), "the 23-pixel bounds are gone");
     }
 
     fn program(stage: HwStage, words: &[u32]) -> NativeProgram {

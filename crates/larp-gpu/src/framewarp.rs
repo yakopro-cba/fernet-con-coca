@@ -32,18 +32,33 @@ pub enum Mode {
     Off = 0,
     /// Enabled: NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX Feature 15).
     On = 1,
+    /// Enabled, but the picture only moves while the aim button is held.
+    Aim = 2,
+    /// Enabled, also together with DLSS frame generation (experimental).
+    OnFg = 3,
+    /// `Aim` and `OnFg` together.
+    AimFg = 4,
 }
 
 impl Mode {
     pub fn from_u8(v: u8) -> Self {
-        if v == 0 { Self::Off } else { Self::On }
+        match v {
+            0 => Self::Off,
+            2 => Self::Aim,
+            3 => Self::OnFg,
+            4 => Self::AimFg,
+            _ => Self::On,
+        }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let s: String = s.trim().to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+        match s.as_str() {
             "0" | "off" | "false" | "no" | "disabled" | "default" => Some(Self::Off),
-            "1" | "on" | "true" | "yes" | "enabled" | "auto" | "nvidia" | "reflex2" | "reflex 2"
-            | "latewarp" | "ngx" => Some(Self::On),
+            "1" | "on" | "true" | "yes" | "enabled" | "auto" | "nvidia" | "reflex2" | "latewarp" | "ngx" => Some(Self::On),
+            "2" | "aim" | "aimonly" => Some(Self::Aim),
+            "3" | "on+fg" | "fg" | "withfg" => Some(Self::OnFg),
+            "4" | "aim+fg" => Some(Self::AimFg),
             _ => None,
         }
     }
@@ -52,7 +67,20 @@ impl Mode {
         match self {
             Self::Off => "Off",
             Self::On => "Reflex 2",
+            Self::Aim => "Reflex 2 (aim only)",
+            Self::OnFg => "Reflex 2 + frame generation",
+            Self::AimFg => "Reflex 2 (aim only) + frame generation",
         }
+    }
+
+    /// The picture only moves while aiming.
+    pub fn aim_only(self) -> bool {
+        matches!(self, Self::Aim | Self::AimFg)
+    }
+
+    /// Also warps while DLSS frame generation runs.
+    pub fn with_fg(self) -> bool {
+        matches!(self, Self::OnFg | Self::AimFg)
     }
 }
 
@@ -102,7 +130,27 @@ pub fn set_vehicle(on: bool) {
 
 #[inline]
 fn look_locked() -> bool {
-    BLOCK_LOCKED.load(Ordering::Acquire) || MENU_LOCKED.load(Ordering::Acquire)
+    BLOCK_LOCKED.load(Ordering::Acquire) || MENU_LOCKED.load(Ordering::Acquire) || aim_gate_closed()
+}
+
+/// `FrameWarpAim` (bindings.ini): warp only while the aim button is held.
+static AIM_GATE: AtomicBool = AtomicBool::new(false);
+static AIM_HELD: AtomicBool = AtomicBool::new(false);
+
+fn aim_gate_closed() -> bool {
+    (AIM_GATE.load(Ordering::Acquire) || mode().aim_only()) && !AIM_HELD.load(Ordering::Acquire)
+}
+
+/// Called every input poll: with `enabled`, Frame Warp only moves the picture
+/// while `aiming`; otherwise it stays armed (feature kept) but warps nothing,
+/// like a menu lock, so no NGX re-creation hitch on each aim.
+pub fn set_aim_gate(enabled: bool, aiming: bool) {
+    let was = aim_gate_closed();
+    AIM_GATE.store(enabled, Ordering::Release);
+    AIM_HELD.store(aiming, Ordering::Release);
+    if was != aim_gate_closed() {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// Live telemetry counters (lock-free reads for expanded F9 overlay & F10 status).
@@ -185,7 +233,7 @@ pub(crate) fn wants_inputs() -> bool {
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
 #[inline]
 pub(crate) fn with_fg_active() -> bool {
-    active() && WITH_FG.load(Ordering::Relaxed)
+    active() && (WITH_FG.load(Ordering::Relaxed) || mode().with_fg())
 }
 
 /// The optional field describes a rotation around the eye. A translated
@@ -1536,7 +1584,7 @@ pub(crate) fn record_warp(
     if mode() == Mode::Off {
         return None;
     }
-    if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
+    if path != WarpPath::Direct && !with_fg_active() {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -1746,6 +1794,13 @@ mod tests {
         assert_eq!(Mode::parse("auto"), Some(Mode::On));
         assert_eq!(Mode::parse("nvidia"), Some(Mode::On));
         assert_eq!(Mode::parse("reflex2"), Some(Mode::On));
+        assert_eq!(Mode::parse("aim"), Some(Mode::Aim));
+        assert_eq!(Mode::parse("on+fg"), Some(Mode::OnFg));
+        assert_eq!(Mode::parse("aim + fg"), Some(Mode::AimFg));
+        assert!(Mode::AimFg.aim_only() && Mode::AimFg.with_fg() && !Mode::On.aim_only() && !Mode::Aim.with_fg());
+        for v in 0..5u8 {
+            assert_eq!(Mode::from_u8(v) as u8, v);
+        }
         assert_eq!(Mode::parse("bogus"), None);
     }
 
