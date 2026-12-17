@@ -40,6 +40,7 @@ const TITLE_CASE: Values = {
   balanced: 'Balanced',
   performance: 'Performance',
   'ultra quality': 'Ultra Quality',
+  'high quality': 'High Quality (72%)',
   'extra quality': 'Extra Quality (88%)',
   'top-left': 'Top left',
   'top-right': 'Top right',
@@ -376,7 +377,7 @@ function choicesFor(key: string, choices: string[]): string[] {
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = state.definitions.get('upscaler_mode')
   disabled ||= !!state.config?.linux?.pins.upscaler_mode
-  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'extra quality', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
+  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'extra quality', 'ultra quality', 'high quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = displayChoice('upscaler_mode')
   const { console: profile, resolution } = state.config.launch
   const backend = settingValue('upscaler')

@@ -485,6 +485,7 @@ pub const SETTINGS: &[Setting] = &[
             c("native", 1.0),
             c("extra quality", 0.88),
             c("ultra quality", 0.77),
+            c("high quality", 0.72),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
