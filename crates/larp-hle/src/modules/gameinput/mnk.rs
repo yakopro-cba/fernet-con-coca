@@ -3260,9 +3260,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     // `WheelNextTab` also turns the tabs of the title's menus (pause, settings)
     // and of the map, where it shows E for its next tab: the legend panel there
     // (D-pad Right) keeps its other keys (the Right arrow).
-    let in_menu = !on_map && crate::mouselook::menu_or_paused().is_some();
+    let menu_reason = crate::mouselook::menu_or_paused();
+    let in_menu = !on_map && menu_reason.is_some();
     gameplay_controls.menu_tabs = b.native_actions.wheel_next_tab != 0 && (in_menu || on_map);
-    gameplay_controls.menu_confirm = b.native_actions.menu_confirm && in_menu;
+    // Shops (clothes, barber...) give A "buy" and X "buy and wear": Space keeps X there,
+    // so Shift (A) and Space (X) stay two different actions.
+    let in_shop = menu_reason == Some("shop_menu");
+    gameplay_controls.menu_confirm = b.native_actions.menu_confirm && in_menu && !in_shop;
     gameplay_controls.menu_back = b.native_actions.menu_back != 0 && in_menu;
     // `SpamKey` also in on-foot interactions with the camera locked (fridge, drink,
     // sit): the title flips their pad layout between the player's preset and the

@@ -110,6 +110,9 @@ const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 /// The right-trigger control a door lock (and other object interactions) turns on:
 /// its LMB ring wants trigger taps, never `LmbMelee` punches (B is its exit).
 const HASH_INTERACT_RT: u32 = 0x07b8_beaf;
+/// The door lock's own ring control. `HASH_INTERACT_RT` alone is on near almost any object
+/// (a punching bag, a door handle...), so only both together mean the lock's RT-tap ring.
+const HASH_LOCK_RING: u32 = 0x1f65_ae1c;
 
 /// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
@@ -1115,7 +1118,7 @@ struct MinigameScan {
     /// `INPUT_SCRIPT_RT` alone is active: a scripted hold prompt (the hand saw,
     /// cutting a lock) that takes RT digitally, not a paired-trigger drill.
     script_rt: bool,
-    /// `HASH_INTERACT_RT` is active (lock picking and similar object prompts).
+    /// The door lock's ring: `HASH_INTERACT_RT` together with `HASH_LOCK_RING`.
     interact_rt: bool,
     /// Hashes of the active right-trigger controls (up to four), for the log.
     rt_hashes: [u32; 4],
@@ -1177,6 +1180,7 @@ unsafe fn scan_minigame_active_in_map(
     let mut script_rt = false;
     let mut rt_hashes = [0u32; 4];
     let mut interact_rt = false;
+    let mut lock_ring = false;
     let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
@@ -1222,6 +1226,7 @@ unsafe fn scan_minigame_active_in_map(
                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
                             interact_rt |= key == RIGHT_TRIGGER && hash == HASH_INTERACT_RT;
+                            lock_ring |= key == RIGHT_TRIGGER && hash == HASH_LOCK_RING;
                             if key == RIGHT_TRIGGER && !rt_hashes.contains(&hash)
                                 && let Some(slot) = rt_hashes.iter_mut().find(|h| **h == 0)
                             {
@@ -1263,7 +1268,7 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt, script_rt, interact_rt, rt_hashes }
+    MinigameScan { stick, trigger_pair: script_lt && script_rt, script_rt, interact_rt: interact_rt && lock_ring, rt_hashes }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
