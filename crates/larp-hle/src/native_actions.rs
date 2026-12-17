@@ -808,7 +808,13 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             if SCRIPT_TRIGGERS.swap(triggers, Ordering::Release) != triggers {
                 tracing::info!(active = triggers, "native actions: trigger minigame context switched");
             }
-            let script_rt = on_foot && ((scan.script_rt && !scan.trigger_pair) || scan.interact_rt);
+            // The door lock: its ring control shows only as the lock opens, the interact RT stays
+            // on while it is open. Latch on the ring, hold while the interact RT lasts (a punching
+            // bag or a door handle only ever shows the interact RT: LmbMelee stays there).
+            static LOCK_LATCH: AtomicBool = AtomicBool::new(false);
+            let lock = on_foot && scan.interact_rt && (scan.lock_ring || LOCK_LATCH.load(Ordering::Relaxed));
+            LOCK_LATCH.store(lock, Ordering::Relaxed);
+            let script_rt = on_foot && ((scan.script_rt && !scan.trigger_pair) || lock);
             if SCRIPT_RT.swap(script_rt, Ordering::Release) != script_rt {
                 tracing::info!(active = script_rt, "native actions: scripted RT prompt switched (LmbMelee pauses)");
             }
@@ -1118,14 +1124,16 @@ struct MinigameScan {
     /// `INPUT_SCRIPT_RT` alone is active: a scripted hold prompt (the hand saw,
     /// cutting a lock) that takes RT digitally, not a paired-trigger drill.
     script_rt: bool,
-    /// The door lock's ring: `HASH_INTERACT_RT` together with `HASH_LOCK_RING`.
+    /// `HASH_INTERACT_RT` is active (near objects; with `lock_ring`, the door lock).
     interact_rt: bool,
+    /// `HASH_LOCK_RING` is active: the door lock's ring opened (it goes away again within a second).
+    lock_ring: bool,
     /// Hashes of the active right-trigger controls (up to four), for the log.
     rt_hashes: [u32; 4],
 }
 
 impl MinigameScan {
-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, script_rt: false, interact_rt: false, rt_hashes: [0; 4] };
+    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, script_rt: false, interact_rt: false, lock_ring: false, rt_hashes: [0; 4] };
 }
 
 /// Return the active right-stick context, control index and scripted trigger pair. A known
@@ -1268,7 +1276,7 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt, script_rt, interact_rt: interact_rt && lock_ring, rt_hashes }
+    MinigameScan { stick, trigger_pair: script_lt && script_rt, script_rt, interact_rt, lock_ring, rt_hashes }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
